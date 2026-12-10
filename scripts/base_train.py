@@ -23,9 +23,11 @@ from contextlib import contextmanager
 
 import wandb
 import torch
+import torch._dynamo
 import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.optim import MOMENTUM_DTYPE
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
@@ -46,6 +48,10 @@ parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (e
 # FP8 training
 parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
+# Activation checkpointing
+parser.add_argument("--activation-checkpointing", action="store_true", help="recompute each block in backward (~35%% more compute, lower activation memory)")
+# Optimizer memory
+parser.add_argument("--muon-momentum-offload", action="store_true", help="keep the Muon momentum buffer in pinned host memory and stream it each step (frees the whole buffer, ~2GB per rank at depth 42, for ~0.4%% slower steps)")
 # Model architecture
 parser.add_argument("--depth", type=int, default=20, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -170,7 +176,7 @@ if args.fp8:
         print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
     else:
         # our custom fp8 is simpler than torchao, written for exact API compatibility
-        from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
+        from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training, enable_opaque_cast
         # from torchao.float8 import Float8LinearConfig, convert_to_float8_training
         import torch.nn as nn
 
@@ -182,14 +188,25 @@ if args.fp8:
                 return False
             if min(mod.in_features, mod.out_features) < 128:
                 return False
+            # The unembedding is deliberately kept in bf16. Its grad_output is the
+            # fp32 logit gradient (we upcast logits before the softcap / loss), and on
+            # sm89 torch.compile mis-compiles an fp8 GEMM with an fp32 operand into
+            # NaNs. It is also not a win: the 2x cheaper GEMM is smaller than the
+            # elementwise cost of quantizing a [B*T, vocab] gradient every step.
+            if fqn == "lm_head":
+                return False
             return True
 
         fp8_config = Float8LinearConfig.from_recipe_name(args.fp8_recipe)
         num_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
         convert_to_float8_training(model, config=fp8_config, module_filter_fn=fp8_module_filter)
+        # Activation checkpointing recomputes the fp8 quantize path in backward, and on sm89
+        # inductor's fused clamp+cast kernel produces NaNs there. An opaque cast avoids the
+        # fused kernel; it costs ~3% step time, so only pay for it when recomputing.
+        enable_opaque_cast(args.activation_checkpointing)
         num_fp8 = sum(1 for m in model.modules() if 'Float8' in type(m).__name__)
         num_skipped = num_linear - num_fp8
-        print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (too small)")
+        print0(f"✓ FP8 training enabled ({args.fp8_recipe} scaling) - converted {num_fp8}/{num_linear} linear layers, skipped {num_skipped} (too small / unembedding)")
 
 # Context manager to temporarily disable FP8 so that model evaluation remains in BF16
 @contextmanager
@@ -243,7 +260,20 @@ def disable_fp8(model):
 # Compile the model
 
 orig_model = model # original, uncompiled model, for saving raw model state_dict and for inference/evaluation (because the shapes may change shape)
+# Activation checkpointing must be set on the uncompiled model: torch.compile reads these
+# plain attributes at trace time, and the blocks are shared between both objects.
+model.gradient_checkpointing = args.activation_checkpointing
+if args.activation_checkpointing:
+    print0("✓ Activation checkpointing enabled")
+# The recompile limit is raised in nanochat/common.py (import time) because the fused
+# optimizer kernels there are compiled with fullgraph=True, where hitting the limit is a
+# hard failure. Just echo the effective values so they show up in the run log.
+print0(f"torch._dynamo recompile limit: {torch._dynamo.config.recompile_limit} (accumulated {torch._dynamo.config.accumulated_recompile_limit})")
 model = torch.compile(model, dynamic=False) # the inputs to model will never change shape so dynamic=False is safe
+# torch.compile silently becomes a no-op when dynamo is disabled, which costs ~20%
+# throughput, so make that loud instead of silently training slower.
+if os.environ.get("TORCHDYNAMO_DISABLE") == "1":
+    print0("WARNING: TORCHDYNAMO_DISABLE=1 is set, so torch.compile is a no-op. Unset it to get the fused kernels.")
 
 # -----------------------------------------------------------------------------
 # Scaling laws and muP extrapolations to determine the optimal training horizon, batch size, learning rates, weight decay.
@@ -313,6 +343,11 @@ optimizer = model.setup_optimizer(
     # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
     weight_decay=weight_decay_scaled,
+    momentum_offload=args.muon_momentum_offload,
+)
+print0(
+    f"Muon momentum: {str(MOMENTUM_DTYPE).removeprefix('torch.')} in "
+    f"{'pinned host memory (offloaded)' if args.muon_momentum_offload else 'VRAM'}"
 )
 
 if resuming:

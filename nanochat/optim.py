@@ -9,10 +9,30 @@ Adapted from: https://github.com/KellerJordan/modded-nanogpt
 Further contributions from @karpathy and @chrisjmccormick.
 """
 
+import os
+
 import torch
 import torch.distributed as dist
 from torch import Tensor
 from nanochat.common import COMPUTE_DTYPE
+
+# Element budget for one call into the fused optimizer kernels. Both kernels allocate
+# fp32 temporaries sized by their input, and torch.compile keeps a workspace for the
+# whole graph, so feeding a huge stack (e.g. every MLP matrix of a deep model at once)
+# can momentarily cost several GB. Splitting along the leading "which param" dim is
+# exact: every element's update is independent of the other params in the stack.
+# 16M elements => at most ~64MiB per fp32 temporary, which keeps the peak of the
+# optimizer step well under a GB even for the widest MLP of a d40 model.
+FUSED_STEP_CHUNK_ELEMS = 16 * 1024 * 1024
+
+# Storage for Muon's first-moment buffer. It is a smoothed gradient, so bf16 adds an error
+# well below the noise the gradients already carry from the fp8 matmuls, and it halves one
+# of the largest single allocations of a deep model: 4.2GB per rank at depth 42 on 2 GPUs
+# (8.5GB unsharded). Measured at d24 over 60 steps, the loss tracks an fp32-momentum run to
+# 2e-4. fp16 is not usable here: its exponent range underflows a running average.
+# Override with NANOCHAT_MOMENTUM_DTYPE=float32 to A/B it.
+_MOMENTUM_DTYPE_MAP = {"bfloat16": torch.bfloat16, "float32": torch.float32}
+MOMENTUM_DTYPE = _MOMENTUM_DTYPE_MAP[os.environ["NANOCHAT_MOMENTUM_DTYPE"]] if "NANOCHAT_MOMENTUM_DTYPE" in os.environ else (torch.bfloat16 if COMPUTE_DTYPE == torch.bfloat16 else torch.float32)
 
 # -----------------------------------------------------------------------------
 """
@@ -127,10 +147,14 @@ def muon_step_fused(
     Some of the constants are 0-D CPU tensors to avoid recompilation when values change.
     """
 
-    # Nesterov momentum
+    # Nesterov momentum. The buffer may be stored narrower than the gradients
+    # (MOMENTUM_DTYPE), so lerp in the buffer's precision and narrow the decay from fp32
+    # instead of computing 1 - 0.95 in bf16. Dtypes are trace-time constants, so this does
+    # not cost a recompile, and .to() returns the tensor itself when the dtypes match.
     momentum = momentum_t.to(stacked_grads.dtype)
-    momentum_buffer.lerp_(stacked_grads, 1 - momentum)
-    g = stacked_grads.lerp_(momentum_buffer, momentum)
+    mb_dtype = momentum_buffer.dtype
+    momentum_buffer.lerp_(stacked_grads.to(mb_dtype), (1 - momentum_t).to(mb_dtype))
+    g = stacked_grads.lerp_(momentum_buffer.to(stacked_grads.dtype), momentum)
 
     # Cast to bf16 for speed when available; skip cast otherwise (fp16 is unstable here due to limited exponent range)
     X = g.bfloat16() if COMPUTE_DTYPE == torch.bfloat16 else g
@@ -250,15 +274,36 @@ class MuonAdamW(torch.optim.Optimizer):
       same buffer as the output for all_gather (stacked_params). This saves memory
       since we don't need both buffers simultaneously.
 
+    Momentum Storage:
+    - The Muon first moment is kept in MOMENTUM_DTYPE (bf16 on bf16 hardware) because it
+      is a smoothed gradient: the narrowing sits below the noise of the fp8 matmuls that
+      produced it, and it halves the largest optimizer-state allocation of a deep model.
+    - With momentum_offload=True it instead lives in pinned host memory and is streamed
+      through a small staging buffer each step, freeing the whole buffer (2.1GB per rank
+      at depth 42) for ~0.5% step time.
+    - Measured on d42 with fp8 + activation checkpointing, 2x L20 (44.4GiB usable per card):
+      fp32 momentum in VRAM OOMs; bf16 in VRAM still OOMs while the compiled backward
+      recomputes (a couple of GiB short); bf16 + offload completes with a 41.2GiB peak.
+      Without torch.compile both bf16 variants fit easily (34.2GiB / 32.3GiB peak), so what
+      d42 is really up against is inductor's backward workspace, not the optimizer itself.
+    - The buffer is normalized back to this layout on the first step after a resume,
+      because Optimizer.load_state_dict() re-casts state to the parameter's dtype/device.
+
     Arguments:
         param_groups: List of dicts, each containing:
             - 'params': List of parameters
             - 'kind': 'adamw' or 'muon'
             - For AdamW groups: 'lr', 'betas', 'eps', 'weight_decay'
             - For Muon groups: 'lr', 'momentum', 'ns_steps', 'beta2', 'weight_decay'
+
+        momentum_offload: keep the Muon momentum buffer in pinned host memory instead of
+            VRAM, streaming it through a small staging buffer every step. This trades PCIe
+            bandwidth (one round trip of the buffer per step, ~0.5% of a d42 step) for its
+            VRAM footprint, which is the difference between fitting and OOM on a 46GB card.
     """
-    def __init__(self, param_groups: list[dict]):
+    def __init__(self, param_groups: list[dict], *, momentum_offload: bool = False):
         super().__init__(param_groups, defaults={})
+        self.momentum_offload = momentum_offload
         # 0-D CPU tensors to avoid torch.compile recompilation when values change
         self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
@@ -270,6 +315,50 @@ class MuonAdamW(torch.optim.Optimizer):
         self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        # Scratch buffers for Muon communication, keyed by (slot, dtype, device) and
+        # grown on demand. They are allocated for the largest shape group once and then
+        # reused by every group and every step. This matters for deep models: allocating
+        # fresh per group per step churns the caching allocator, and the async NCCL work
+        # keeps the tensors it was handed alive, so several GB per shape group pile up
+        # over the first steps and never come back (measured ~16GB for depth 32 on 2 GPUs).
+        self._muon_scratch_buffers: dict[tuple, Tensor] = {}
+
+    def _muon_scratch(self, slot: str, numel: int, dtype: torch.dtype, device: torch.device) -> Tensor:
+        """Return a flat persistent buffer of at least `numel` elements for `slot`."""
+        key = (slot, dtype, device)
+        buf = self._muon_scratch_buffers.get(key)
+        if buf is None or buf.numel() < numel:
+            buf = torch.empty(numel, dtype=dtype, device=device)
+            self._muon_scratch_buffers[key] = buf
+        return buf[:numel]
+
+    def _momentum_device(self, device: torch.device) -> torch.device:
+        """Where the Muon momentum buffer lives: the compute device, or pinned host memory."""
+        return torch.device("cpu") if self.momentum_offload else device
+
+    def _muon_state(self, group: dict, shape: torch.Size, chunk_size: int, device: torch.device) -> dict:
+        """Get or create the Muon moments for a shape group, in this run's storage layout."""
+        state = self.state[group['params'][0]]
+        if "momentum_buffer" not in state:
+            momentum_device = self._momentum_device(device)
+            state["momentum_buffer"] = torch.zeros(
+                chunk_size, *shape, dtype=MOMENTUM_DTYPE, device=momentum_device,
+                pin_memory=momentum_device.type == "cpu",
+            )
+        elif state["momentum_buffer"].dtype != MOMENTUM_DTYPE or state["momentum_buffer"].device.type != self._momentum_device(device).type:
+            # load_state_dict() casts floating-point state to the parameter's dtype and
+            # device, so a resumed run arrives with fp32/CUDA momentum no matter how this
+            # run stores it. Normalize once, here, or a resume silently loses both the
+            # halved footprint and the offload (and can OOM on the very next step).
+            momentum = state["momentum_buffer"].to(device=self._momentum_device(device), dtype=MOMENTUM_DTYPE)
+            state["momentum_buffer"] = momentum.pin_memory() if self.momentum_offload else momentum
+        if "second_momentum_buffer" not in state:
+            state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
+            # The second moment is a tiny (per-row/col) tensor, so keep it in the parameter
+            # dtype: narrowing it would buy no memory and cost precision in the rsqrt.
+            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=group['params'][0].dtype, device=device)
+        return state
+
 
     def _reduce_adamw(self, group: dict, world_size: int) -> dict:
         """Launch async reduce ops for AdamW group. Returns info dict with per-param infos."""
@@ -296,23 +385,42 @@ class MuonAdamW(torch.optim.Optimizer):
         """Launch async reduce op for Muon group. Returns info dict."""
         params = group['params']
         if world_size == 1:
-            # Single rank: this rank owns all params, the stacked grads are the "chunk"
-            grad_chunk = torch.stack([p.grad for p in params])
+            # Single rank: this rank owns all params, the stacked grads are the "chunk".
+            # Copy into the persistent buffer one param at a time and drop each gradient
+            # as we go, so the live footprint stays at one stack instead of stack + grads.
+            p = params[0]
+            shape, device, dtype = p.shape, p.device, p.dtype
+            grad_chunk = self._muon_scratch(
+                "chunk", len(params) * shape.numel(), dtype, device
+            ).view(len(params), *shape)
+            for dst, p in zip(grad_chunk, params):
+                dst.copy_(p.grad)
+                p.grad = None
             return dict(future=None, grad_chunk=grad_chunk, stacked_grads=None, chunk_size=len(params))
         chunk_size = (len(params) + world_size - 1) // world_size
         padded_num_params = chunk_size * world_size
         p = params[0]
         shape, device, dtype = p.shape, p.device, p.dtype
+        per_param = shape.numel()
 
-        # Stack grads and zero-pad to padded_num_params
-        grad_stack = torch.stack([p.grad for p in params])
-        stacked_grads = torch.empty(padded_num_params, *shape, dtype=dtype, device=device)
-        stacked_grads[:len(params)].copy_(grad_stack)
+        # Stack grads into the persistent buffer directly. torch.stack would materialize a
+        # second full-size copy of every gradient first, which is a multi-GB spike for
+        # deep models (one shape group can be several GB on its own).
+        stacked_grads = self._muon_scratch(
+            "stacked", padded_num_params * per_param, dtype, device
+        ).view(padded_num_params, *shape)
+        # Drop each gradient right after it has been copied: the total live memory stays
+        # at one stack (copied rows + remaining grads) instead of two.
+        for dst, p in zip(stacked_grads, params):
+            dst.copy_(p.grad)
+            p.grad = None
         if len(params) < padded_num_params:
             stacked_grads[len(params):].zero_()
 
         # Reduce_scatter to get this rank's chunk
-        grad_chunk = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
+        grad_chunk = self._muon_scratch(
+            "chunk", chunk_size * per_param, dtype, device
+        ).view(chunk_size, *shape)
         future = dist.reduce_scatter_tensor(grad_chunk, stacked_grads, op=dist.ReduceOp.AVG, async_op=True).get_future()
 
         return dict(future=future, grad_chunk=grad_chunk, stacked_grads=stacked_grads, chunk_size=chunk_size)
@@ -324,6 +432,11 @@ class MuonAdamW(torch.optim.Optimizer):
             pinfo = param_infos[p]
             if pinfo['future'] is not None:
                 pinfo['future'].wait()
+                if not pinfo['is_small']:
+                    # The reduce_scatter produced the chunk we update below, so the
+                    # full-size gradient is dead now. Dropping it frees several GB
+                    # before the Muon groups (most of the parameters) run.
+                    p.grad = None
             grad_slice = pinfo['grad_slice']
             state = self.state[p]
 
@@ -374,40 +487,28 @@ class MuonAdamW(torch.optim.Optimizer):
         num_owned = min(chunk_size, max(0, len(params) - start_idx))
 
         # Get or create group-level state
-        state = self.state[p]
-        if "momentum_buffer" not in state:
-            state["momentum_buffer"] = torch.zeros(chunk_size, *shape, dtype=dtype, device=device)
-        if "second_momentum_buffer" not in state:
-            state_shape = (chunk_size, shape[-2], 1) if shape[-2] >= shape[-1] else (chunk_size, 1, shape[-1])
-            state["second_momentum_buffer"] = torch.zeros(state_shape, dtype=dtype, device=device)
+        state = self._muon_state(group, shape, chunk_size, device)
         red_dim = -1 if shape[-2] >= shape[-1] else -2
 
-        stacked_owned = None
-        if num_owned > 0:
-            owned_params = [params[start_idx + i] for i in range(num_owned)]
-            stacked_owned = torch.stack(owned_params)
-
-            # Fill 0-D tensors and run fused kernel
-            self._muon_momentum_t.fill_(group["momentum"])
-            self._muon_beta2_t.fill_(group["beta2"])
-            self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
-            self._muon_wd_t.fill_(group["weight_decay"])
-            muon_step_fused(
-                grad_chunk[:num_owned], stacked_owned,
-                state["momentum_buffer"][:num_owned], state["second_momentum_buffer"][:num_owned],
-                self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
-                group["ns_steps"], red_dim,
-            )
-
         if info['stacked_grads'] is None:
-            # Single rank: no gather needed, the updated stack maps directly onto the params
-            gather_list.append(dict(future=None, stacked_params=stacked_owned, params=params))
+            # Single rank: this rank owns every param. Stack them, update in place, and
+            # map the result straight back onto the params in _finish_gathers.
+            stacked_params = torch.stack(params[:num_owned]) if num_owned > 0 else None
+            if num_owned > 0:
+                self._muon_step(group, grad_chunk, stacked_params, state, num_owned, red_dim, shape)
+            gather_list.append(dict(future=None, stacked_params=stacked_params, params=params))
             return
 
-        # Build the input buffer for all_gather
-        updated_params = torch.empty(chunk_size, *shape, dtype=dtype, device=device)
+        # Distributed: build the all-gather input from our owned params and update that
+        # buffer in place. Both this buffer and the gather output are persistent scratch,
+        # so a step does not allocate (and, worse, keep) fresh multi-GB tensors per group.
+        updated_params = self._muon_scratch(
+            "updated", chunk_size * shape.numel(), dtype, device
+        ).view(chunk_size, *shape)
         if num_owned > 0:
-            updated_params[:num_owned].copy_(stacked_owned)
+            for dst, src in zip(updated_params, params[start_idx:start_idx + num_owned]):
+                dst.copy_(src)
+            self._muon_step(group, grad_chunk, updated_params[:num_owned], state, num_owned, red_dim, shape)
         if num_owned < chunk_size:
             updated_params[num_owned:].zero_()
 
@@ -415,6 +516,41 @@ class MuonAdamW(torch.optim.Optimizer):
         stacked_params = info["stacked_grads"]
         future = dist.all_gather_into_tensor(stacked_params, updated_params, async_op=True).get_future()
         gather_list.append(dict(future=future, stacked_params=stacked_params, params=params))
+
+    def _muon_step(self, group: dict, grad_chunk: Tensor, stacked_params: Tensor, state: dict, num_owned: int, red_dim: int, shape: torch.Size) -> None:
+        """Fill the 0-D hyperparameter tensors and run the fused Muon update in place."""
+        self._muon_momentum_t.fill_(group["momentum"])
+        self._muon_beta2_t.fill_(group["beta2"])
+        self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
+        self._muon_wd_t.fill_(group["weight_decay"])
+        # Process the owned params in batches so the fused kernel's fp32/bf16 workspace
+        # stays bounded. Params in a stack are independent, so the result is identical.
+        per_param = max(1, shape.numel())
+        params_per_call = max(1, FUSED_STEP_CHUNK_ELEMS // per_param)
+        momentum_buffer = state["momentum_buffer"]
+        offload = momentum_buffer.device.type == "cpu"
+        for start in range(0, num_owned, params_per_call):
+            end = min(start + params_per_call, num_owned)
+            if offload:
+                # Stream just this batch of momentum through a GPU staging buffer instead of
+                # keeping the whole buffer resident. Both copies are async and land on the
+                # compute stream, so the kernel is ordered after the H2D load and the next
+                # batch's H2D is ordered after this batch's D2H store; no explicit sync.
+                staging = self._muon_scratch(
+                    "momentum", (end - start) * per_param, momentum_buffer.dtype, grad_chunk.device
+                ).view(end - start, *shape)
+                staging.copy_(momentum_buffer[start:end], non_blocking=True)
+                batch_momentum = staging
+            else:
+                batch_momentum = momentum_buffer[start:end]
+            muon_step_fused(
+                grad_chunk[start:end], stacked_params[start:end],
+                batch_momentum, state["second_momentum_buffer"][start:end],
+                self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t, self._muon_beta2_t,
+                group["ns_steps"], red_dim,
+            )
+            if offload:
+                momentum_buffer[start:end].copy_(staging, non_blocking=True)
 
     def _finish_gathers(self, gather_list: list) -> None:
         """Wait for all gathers and copy Muon params back."""
@@ -435,25 +571,34 @@ class MuonAdamW(torch.optim.Optimizer):
             rank = 0
             world_size = 1
 
-        # Phase 1: launch all async reduce ops
-        reduce_infos: list[dict] = []
+        # Phase 1: launch async reduces for the AdamW groups. Their update only works on a
+        # small slice of each grad, so keeping them in flight costs little memory.
+        # Muon groups are deferred to Phase 2 because each one needs a full-size stacked
+        # grad buffer; allocating those for every shape group at once costs
+        # (number of groups) * (matrix params) bytes, which is many GB for d32/d40 and
+        # does not fit on a 48GB GPU.
+        reduce_infos: list[dict | None] = []
         for group in self.param_groups:
             if group['kind'] == 'adamw':
                 reduce_infos.append(self._reduce_adamw(group, world_size))
             elif group['kind'] == 'muon':
-                reduce_infos.append(self._reduce_muon(group, world_size))
+                reduce_infos.append(None)
             else:
                 raise ValueError(f"Unknown optimizer kind: {group['kind']}")
 
-        # Phase 2: wait for reduces, compute updates, launch gathers
+        # Phase 2: compute AdamW updates (their async gathers overlap the Muon work), then
+        # run each Muon group's reduce -> update -> gather -> copy-back in sequence so only
+        # one group's stacked buffers are resident at a time.
         gather_list: list[dict] = []
         for group, info in zip(self.param_groups, reduce_infos):
             if group['kind'] == 'adamw':
                 self._compute_adamw(group, info, gather_list, rank, world_size)
-            elif group['kind'] == 'muon':
-                self._compute_muon(group, info, gather_list, rank)
             else:
-                raise ValueError(f"Unknown optimizer kind: {group['kind']}")
+                info = self._reduce_muon(group, world_size)
+                muon_gather: list[dict] = []
+                self._compute_muon(group, info, muon_gather, rank)
+                self._finish_gathers(muon_gather)
+                del info, muon_gather
 
-        # Phase 3: wait for gathers, copy back
+        # Phase 3: wait for the AdamW gathers, copy back
         self._finish_gathers(gather_list)

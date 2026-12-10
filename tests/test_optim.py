@@ -16,7 +16,7 @@ cuda_available = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not cuda_available, reason="optimizer tests require CUDA")
 
 if cuda_available:
-    from nanochat.optim import MuonAdamW
+    from nanochat.optim import MuonAdamW, MOMENTUM_DTYPE
 
 DEVICE = "cuda"
 
@@ -75,6 +75,49 @@ def test_determinism():
         results.append([p.detach().clone() for p in params])
     for pa, pb in zip(*results):
         assert torch.equal(pa, pb)
+
+
+def muon_momenta(opt, groups):
+    return [opt.state[g["params"][0]]["momentum_buffer"] for g in groups if g["kind"] == "muon"]
+
+
+def test_momentum_offload_matches_resident():
+    """Host-offloaded momentum must reproduce the resident (VRAM) trajectory exactly."""
+    trajectories = {}
+    for offload in (False, True):
+        params, groups = make_params_and_groups()
+        opt = MuonAdamW(groups, momentum_offload=offload)
+        for step in range(3):
+            gen = torch.Generator(device=DEVICE).manual_seed(step)
+            for p in params:
+                p.grad = torch.randn(p.shape, generator=gen, device=DEVICE) * 0.01
+            opt.step()
+        trajectories[offload] = ([p.detach().clone() for p in params], muon_momenta(opt, groups))
+    for resident, offloaded in zip(trajectories[False][0], trajectories[True][0]):
+        assert torch.equal(resident, offloaded)
+    assert all(m.device.type == "cuda" for m in trajectories[False][1])
+    assert all(m.device.type == "cpu" and m.is_pinned() for m in trajectories[True][1])
+
+
+def test_muon_state_layout_survives_resume():
+    """A resumed run gets fp32/CUDA momentum from load_state_dict(); one step must restore the layout."""
+    params, groups = make_params_and_groups()
+    opt = MuonAdamW(groups, momentum_offload=True)
+    for p in params:
+        p.grad = torch.randn(p.shape, device=DEVICE) * 0.01
+    opt.step()
+    # Simulate Optimizer.load_state_dict(), which re-casts floating-point state to the
+    # parameter's dtype and device (fp32 matrices => fp32/CUDA momentum).
+    for group in groups:
+        if group["kind"] == "muon":
+            state = opt.state[group["params"][0]]
+            state["momentum_buffer"] = state["momentum_buffer"].clone().to(device=DEVICE, dtype=torch.float32)
+    for p in params:
+        p.grad = torch.randn(p.shape, device=DEVICE) * 0.01
+    opt.step()
+    momenta = muon_momenta(opt, groups)
+    assert all(m.device.type == "cpu" for m in momenta)
+    assert all(m.dtype == MOMENTUM_DTYPE for m in momenta)
 
 
 def test_convergence():

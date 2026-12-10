@@ -6,9 +6,21 @@ import os
 import re
 import logging
 import urllib.request
+
 import torch
+import torch._dynamo
 import torch.distributed as dist
 from filelock import FileLock
+
+# The caching allocator carves VRAM into fixed-size segments, and a deep model's backward
+# touches many differently sized temporaries per layer, so it fragments badly: on 2x L20
+# the depth-40 peak went from 43.5GB allocated (44.8GB reserved, OOM against a 45GB card)
+# to 39.4GB with reserved == allocated. expandable_segments lets segments grow instead, so
+# this is the difference between fitting and not fitting for d40. It has to happen before
+# the allocator is created, i.e. before the first CUDA call below; users can override it.
+_alloc_conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+if "expandable_segments" not in _alloc_conf:
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = ",".join(filter(None, [_alloc_conf, "expandable_segments:True"]))
 
 # The dtype used for compute (matmuls, activations). Master weights stay fp32 for optimizer precision.
 # Linear layers cast their weights to this dtype in forward, replacing torch.amp.autocast.
@@ -30,6 +42,17 @@ def _detect_compute_dtype():
     # Note: MPS on recent macOS also handles bf16 fine, opt in via NANOCHAT_DTYPE=bfloat16
     return torch.float32, "auto-detected: no CUDA (CPU/MPS)"
 COMPUTE_DTYPE, COMPUTE_DTYPE_REASON = _detect_compute_dtype()
+
+# torch.compile keeps one graph per distinct input signature, so a model that calls the
+# fused optimizer kernels in nanochat/optim.py once per parameter produces one graph per
+# (shape, dtype, rank) combination. The default limit of 8 is far too small for deep
+# models (d32/d40), and because those kernels are compiled with fullgraph=True, exceeding
+# it is a hard failure (FailOnRecompileLimitHit), not a silent eager fallback. Raise it
+# here, at import time, so every entry point (training script, dev probes) is covered.
+# 8192 graphs is ~1000x what a real model needs, so this is a safety net, not a budget.
+RECOMPILE_LIMIT = int(os.environ.get("NANOCHAT_RECOMPILE_LIMIT", "8192"))
+torch._dynamo.config.recompile_limit = RECOMPILE_LIMIT
+torch._dynamo.config.accumulated_recompile_limit = max(32768, RECOMPILE_LIMIT * 4)
 
 class ColoredFormatter(logging.Formatter):
     """Custom formatter that adds colors to log messages."""
@@ -253,6 +276,7 @@ def get_peak_flops(device_name: str) -> float:
         (["l40s"], 362e12),
         (["l40-s"], 362e12),
         (["l40 s"], 362e12),
+        (["l20"], 119.5e12),
         (["l4"], 121e12),
         # AMD CDNA accelerators
         (["mi355"], 2.5e15),
@@ -306,6 +330,7 @@ def get_peak_bandwidth(device_name: str) -> float:
         (["l40s"], 864e9),
         (["l40-s"], 864e9),
         (["l40 s"], 864e9),
+        (["l20"], 864e9),
         (["l4"], 300e9),
         # AMD CDNA accelerators
         (["mi355"], 8.0e12),

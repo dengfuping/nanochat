@@ -77,6 +77,35 @@ from nanochat.common import COMPUTE_DTYPE
 # Avoid division by zero when computing scale from an all-zeros tensor
 EPS = 1e-12
 
+# When True, the fp8 cast goes through an opaque custom op. Only needed (and only paid
+# for) when activation checkpointing is enabled, see fp8_cast and enable_opaque_cast.
+OPAQUE_CAST = False
+
+
+def enable_opaque_cast(enabled: bool) -> None:
+    """Route the fp8 quantize cast through the opaque custom op (see fp8_cast)."""
+    global OPAQUE_CAST
+    OPAQUE_CAST = enabled
+
+
+@torch.library.custom_op("nanochat::fp8_cast", mutates_args=())
+def fp8_cast(x: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
+    """Saturating cast to FP8 that torch.compile keeps opaque.
+
+    Inductor normally fuses scale -> clamp -> cast-to-fp8 into one pointwise kernel.
+    On sm89 that fused kernel produces NaNs when the surrounding region is recomputed
+    by activation checkpointing (aot_eager is bit-exact, so it is an inductor codegen
+    bug, not a math bug). Routing the cast through a custom op makes inductor emit a
+    call to the eager aten kernel instead, which costs one extra kernel launch per
+    quantized operand (measured ~3% step time on depth 40) and fixes the NaNs.
+    """
+    return x.to(fp8_dtype)
+
+
+@fp8_cast.register_fake
+def _fp8_cast_fake(x: torch.Tensor, fp8_dtype: torch.dtype) -> torch.Tensor:
+    return torch.empty_like(x, dtype=fp8_dtype)
+
 
 @torch.no_grad()
 def _to_fp8(x, fp8_dtype):
@@ -100,7 +129,7 @@ def _to_fp8(x, fp8_dtype):
     # casting — PyTorch's default is to wrap, not saturate), then cast to FP8
     x_scaled = x.float() * scale
     x_clamped = x_scaled.clamp(-fp8_max, fp8_max)
-    x_fp8 = x_clamped.to(fp8_dtype)
+    x_fp8 = fp8_cast(x_clamped, fp8_dtype) if OPAQUE_CAST else x_clamped.to(fp8_dtype)
     # _scaled_mm expects the *inverse* of our scale (it multiplies by this to
     # convert FP8 values back to the original range during the matmul)
     inv_scale = scale.reciprocal()
