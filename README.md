@@ -7,13 +7,81 @@ nanochat is the simplest experimental harness for training LLMs. It is designed 
 
 For questions about the repo, I recommend either using [DeepWiki](https://deepwiki.com/karpathy/nanochat) from Devin/Cognition to ask questions about the repo, or use the [Discussions tab](https://github.com/karpathy/nanochat/discussions), or come by the [#nanochat](https://discord.com/channels/1020383067459821711/1427295580895314031) channel on Discord.
 
+---
+
+## Training on 2x L20
+
+Upstream's reference node is an 8xH100 box, with A100 called out as a slower fallback. This fork
+takes the opposite trade-off: run the same recipe on **two 46 GB sm89 cards**, which is how the
+released [`nanochat-1.4b-d24`](https://huggingface.co/dengfuping/nanochat-1.4b-d24) checkpoint was
+trained. It is not a leaderboard entry, because the leaderboard is defined on an 8xH100 node, but the
+recipe and the CORE evaluation are the same.
+
+| | Value |
+| --- | --- |
+| GPUs | 2x NVIDIA L20, 46,068 MiB each (44.4 GiB usable), sm89, driver 570.86.10 / CUDA 12.8 |
+| Model | `--depth 24 --aspect-ratio 64`: 1,384,122,122 params (679M non-embedding), seq 2048, vocab 32768 |
+| Precision | bf16 compute, fp8 linear layers (tensorwise; 144 of 158 converted), FA3 attention |
+| Batch | 1,048,576 tokens: 2 ranks x 8 x 2048, gradient accumulation 32 |
+| Steps / tokens | 8,352 steps / 8,757,706,752 tokens (target param:data ratio 12) |
+| Compute | 4.182e19 FLOPs |
+| Throughput | 20.95 s/step, 50,030 tok/s for both cards (~25,000 per card) |
+| Peak VRAM | 29,239 MiB per card, with no activation checkpointing and no momentum offload |
+| Wall clock | 48.55 h of training, 49 h 27 m including the final CORE and the periodic evals |
+| Validation bpb | 0.6974 on 2M tokens (training log), 0.7144 on 20M tokens (separate eval pass) |
+| CORE | 0.2586 over 22 tasks; GPT-2 is 0.256525 |
+
+![Validation loss and CORE score for the 1.38B run on 2x L20](dev/l20_training_curve.png)
+
+Read the CORE number as a tie, not a win: the margin over GPT-2 is 0.0021, while a single CORE
+evaluation at this model size moves by about ±0.008. The 20M-token validation bpb, 0.7144, is also
+below the 0.718-0.719 the ClimbMix leaderboard entries report, but those use the default 40M-token
+eval budget, so treat it as corroboration rather than a like-for-like number. One run is not enough
+to claim a stable pass.
+
+The log prints `bf16_mfu` at ~100%. That figure is relative to the bf16 peak (119.5 TFLOPS per L20,
+now in the `common.py` table) while 144 linear layers actually run in fp8, so the honest number is
+the aggregate 2.39e14 FLOP/s - about half of what the two cards can do in fp8.
+
+Compared with the upstream reference node, the same recipe (d24, param:data ratio 12) takes ~3.0 h on
+8xH100 and scores 0.25851. Here it takes 48.6 h and scores 0.2586: 16x the wall clock, of which 4x is
+having 2 cards instead of 8 and ~4x is lower per-card throughput (4.9e14 vs 1.2e14 FLOP/s). In
+GPU-hours that is ~24 vs ~97. Only CORE and wall clock are comparable; that leaderboard run predates
+ClimbMix, so its bits-per-byte is not comparable.
+
+To reproduce:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,2 NANOCHAT_MOMENTUM_DTYPE=float32 \
+torchrun --standalone --nproc_per_node=2 -m scripts.base_train -- \
+    --depth 24 --aspect-ratio 64 --fp8 \
+    --target-param-data-ratio 12 \
+    --device-batch-size 8 \
+    --model-tag d24a64r12 \
+    --eval-every 500 --eval-tokens 2097152 \
+    --core-metric-every 999999 --core-metric-max-per-task -1 \
+    --sample-every -1 --save-every 2000
+```
+
+Notes for cards in this memory class:
+
+- `--fp8` works on sm89, not just H100+. Without the `fp8_cast` custom op and the `lm_head` exclusion
+  from this fork, fp8 plus activation checkpointing produces NaNs on this architecture.
+- Depth 24 fits at `--device-batch-size 8` with nothing else enabled. Lower it further (4, 2, 1) before
+  reaching for checkpointing; the total batch is held constant by gradient accumulation, so the only
+  cost is a little throughput.
+- Depth 40 and up: add `--activation-checkpointing`. Depth 42 on 46 GB additionally needs
+  `--muon-momentum-offload`; that combination peaks at 41.2 GiB.
+- `NANOCHAT_MOMENTUM_DTYPE=float32` in the command above matches upstream's optimizer behaviour. The
+  fork defaults to bf16 to halve that buffer; earlier bf16 runs looked ~0.02 CORE worse locally, but
+  that was not a controlled A/B, so the released configuration stays on fp32.
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
-`92d63d4` and adds the changes listed below. It exists to train a 1.38B model (`--depth 24
---aspect-ratio 64 --target-param-data-ratio 12`, 8.76B tokens) from scratch on **2x NVIDIA L20
-(46 GB, sm89)** rather than an 8xH100 node, and to publish the result. None of this changes upstream
-behaviour while the new flags are off.
+`92d63d4` and adds the changes listed below. They exist to make that run fit and stay numerically
+stable on L20; the run itself is above. None of this changes upstream behaviour while the new flags
+are off.
 
 ### Memory: depth 40+ fits on a 46 GB card
 
@@ -64,6 +132,8 @@ download ClimbMix through a proxy.
 | `NANOCHAT_DATA_BASE_URL` | upstream ClimbMix URL | Override the dataset shard base URL. |
 | `NANOCHAT_RECOMPILE_LIMIT` | `8192` | `torch._dynamo` per-function recompile limit. |
 
+---
+
 ## Time-to-GPT-2 Leaderboard
 
 Presently, the main focus of development is on tuning the pretraining stage, which takes the most amount of compute. Inspired by the modded-nanogpt repo and to incentivise progress and community collaboration, nanochat maintains a leaderboard for a "GPT-2 speedrun", which is the wall-clock time required to train a nanochat model to GPT-2 grade capability, as measured by the DCLM CORE score. The [runs/speedrun.sh](runs/speedrun.sh) script always reflects the reference way to train GPT-2 grade model and talk to it. The current leaderboard looks as follows:
@@ -89,7 +159,7 @@ See [dev/LEADERBOARD.md](dev/LEADERBOARD.md) for more docs on how to interpret a
 nanochat uses [uv](https://docs.astral.sh/uv/) for dependency management. To install:
 
 ```bash
-uv sync --extra gpu    # Use for CUDA (A100/H100/etc.)
+uv sync --extra gpu    # Use for CUDA (A100/H100/L20/etc.)
 uv sync --extra cpu    # (or) Use for CPU-only / MPS
 source .venv/bin/activate
 ```
@@ -137,7 +207,7 @@ A few more notes:
 
 - The code will run just fine on the Ampere 8XA100 GPU node as well, but a bit slower.
 - All code will run just fine on even a single GPU by omitting `torchrun`, and will produce ~identical results (code will automatically switch to gradient accumulation), but you'll have to wait 8 times longer.
-- If your GPU(s) have less than 80GB, you'll have to tune some of the hyperparameters or you will OOM / run out of VRAM. Look for `--device-batch-size` in the scripts and reduce it until things fit. E.g. from 32 (default) to 16, 8, 4, 2, or even 1. Less than that you'll have to know a bit more what you're doing and get more creative.
+- If your GPU(s) have less than 80GB, you'll have to tune some of the hyperparameters or you will OOM / run out of VRAM. Look for `--device-batch-size` in the scripts and reduce it until things fit. E.g. from 32 (default) to 16, 8, 4, 2, or even 1. Less than that you'll have to know a bit more what you're doing and get more creative. [Training on 2x L20](#training-on-2x-l20) is a worked example on 46 GB cards.
 - Most of the code is fairly vanilla PyTorch so it should run on anything that supports that - xpu, mps, or etc, but I haven't personally exercised all of these code paths so there might be sharp edges.
 
 ## Research
@@ -205,6 +275,7 @@ I've published a number of guides that might contain helpful information, most r
 ├── LICENSE
 ├── README.md
 ├── dev
+│   ├── l20_training_curve.png      # Validation loss and CORE for the 2x L20 run
 │   ├── nanochat.png
 │   └── repackage_data_reference.py # Pretraining data shard generation
 ├── nanochat

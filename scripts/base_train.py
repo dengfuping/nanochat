@@ -46,7 +46,7 @@ parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('d
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
 # FP8 training
-parser.add_argument("--fp8", action="store_true", help="enable FP8 training (requires H100+ GPU)")
+parser.add_argument("--fp8", action="store_true", help="enable FP8 training (needs float8 tensor cores: SM 89+, tested on H100 and L20)")
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Activation checkpointing
 parser.add_argument("--activation-checkpointing", action="store_true", help="recompute each block in backward (~35%% more compute, lower activation memory)")
