@@ -7,6 +7,63 @@ nanochat is the simplest experimental harness for training LLMs. It is designed 
 
 For questions about the repo, I recommend either using [DeepWiki](https://deepwiki.com/karpathy/nanochat) from Devin/Cognition to ask questions about the repo, or use the [Discussions tab](https://github.com/karpathy/nanochat/discussions), or come by the [#nanochat](https://discord.com/channels/1020383067459821711/1427295580895314031) channel on Discord.
 
+## Changes in this fork
+
+This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
+`92d63d4` and adds the changes listed below. It exists to train a 1.38B model (`--depth 24
+--aspect-ratio 64 --target-param-data-ratio 12`, 8.76B tokens) from scratch on **2x NVIDIA L20
+(46 GB, sm89)** rather than an 8xH100 node, and to publish the result. None of this changes upstream
+behaviour while the new flags are off.
+
+### Memory: depth 40+ fits on a 46 GB card
+
+| File | Change |
+| --- | --- |
+| `nanochat/common.py` | Sets `expandable_segments:True` before the caching allocator exists (overridable through `PYTORCH_CUDA_ALLOC_CONF`); raises the `torch._dynamo` recompile limits to 8192 / 32768, because the fused optimizer kernels are compiled with `fullgraph=True`, where hitting the limit is a hard failure rather than a silent fallback; adds L20 to the peak-FLOPs (119.5 TFLOPS bf16) and peak-bandwidth (864 GB/s) tables so MFU is reported correctly. |
+| `nanochat/optim.py` | Stores Muon's first moment in bf16 by default (`NANOCHAT_MOMENTUM_DTYPE=float32` to A/B it), halving the largest single optimizer allocation; adds an optional `momentum_offload` that keeps it in pinned host memory and streams it through a staging buffer each step; reuses persistent scratch buffers for Muon communication instead of allocating per group per step; chunks the fused update to 16M elements; and runs Muon groups serially so only one group's stacked buffers are resident at a time. |
+| `nanochat/gpt.py` | Adds a `gradient_checkpointing` flag that recomputes each block in backward; `num_scaling_params()` now counts `nn.Linear` subclasses so FLOP estimates stay correct once fp8 conversion swaps `Linear` for `Float8Linear`; `setup_optimizer()` forwards `momentum_offload`. |
+| `tests/test_optim.py` | Two new tests: host-offloaded momentum must reproduce the resident trajectory bit for bit, and one step after a resume must restore the bf16/offload layout that `load_state_dict()` clobbers. |
+
+Measured at depth 42 with fp8 + activation checkpointing on 2xL20 (44.4 GiB usable per card): fp32
+momentum in VRAM OOMs; bf16 in VRAM still OOMs while the compiled backward recomputes; bf16 + offload
+completes with a 41.2 GiB peak. Without `torch.compile` both bf16 variants fit easily (34.2 / 32.3
+GiB), so the binding constraint is inductor's backward workspace, not the optimizer state.
+
+### FP8 correctness on sm89
+
+| File | Change |
+| --- | --- |
+| `nanochat/fp8.py` | Adds an `fp8_cast` custom op and `enable_opaque_cast()`. Inductor normally fuses scale -> clamp -> cast-to-fp8 into one pointwise kernel, and on sm89 that fused kernel produces NaNs when the surrounding region is recomputed by activation checkpointing (`aot_eager` is bit-exact, so it is a codegen bug and not a math bug). Routing the cast through a custom op emits the eager aten kernel instead, at the cost of one extra launch per quantized operand (~3% step time at depth 40). |
+| `scripts/base_train.py` | `lm_head` is no longer converted to fp8: its `grad_output` is the fp32 logit gradient, and on sm89 an fp8 GEMM with an fp32 operand is mis-compiled into NaNs. It is also not a win, since quantizing a `[B*T, vocab]` gradient every step costs more than the cheaper GEMM saves. The opaque cast is enabled only together with `--activation-checkpointing`. |
+
+### Data fetching
+
+`nanochat/dataset.py` honours `NANOCHAT_DATA_BASE_URL` for the shard base URL, which is needed to
+download ClimbMix through a proxy.
+
+### Hugging Face export and local serving
+
+| File | What it does |
+| --- | --- |
+| `scripts/export_hf.py` | Converts a training checkpoint into a self-contained release folder: one bf16 `model.safetensors` (per-layer scalars stay fp32), `config.json`, tokenizer tables as JSON, the standalone `model.py` / `generate.py`, and the model card. |
+| `scripts/verify_hf_export.py` | Loads the original fp32-master checkpoint through `nanochat` and the published safetensors through `release/hf/model.py`, then compares logits on fixed token sequences. |
+| `scripts/publish_hf.sh` | Creates the repo, sets its visibility explicitly, and uploads the folder through the local proxy. |
+| `scripts/serve_base.py` | Minimal standard-library + torch inference server (`/health`, `/generate`, and a tiny HTML page), so a checkpoint can be exercised without installing a web framework. |
+| `scripts/slice_train_log.py` | Splits a training log into a colour-stripped `clean.log` plus a markdown index of milestone line numbers. |
+| `release/hf/model.py` | Standalone port of the forward pass that depends only on `torch` and is driven entirely by `config.json`. |
+| `release/hf/generate.py` | Text-continuation CLI for the published base model. |
+| `release/hf/README.md` | The model card that ships with the weights. |
+
+### New flags and environment variables
+
+| Name | Default | Effect |
+| --- | --- | --- |
+| `--activation-checkpointing` | off | Recompute each block in backward: ~35% more compute for much lower activation memory. |
+| `--muon-momentum-offload` | off | Keep Muon's momentum in pinned host memory instead of VRAM. |
+| `NANOCHAT_MOMENTUM_DTYPE` | `bfloat16` on bf16 hardware | Momentum storage dtype; set `float32` to compare against upstream behaviour. |
+| `NANOCHAT_DATA_BASE_URL` | upstream ClimbMix URL | Override the dataset shard base URL. |
+| `NANOCHAT_RECOMPILE_LIMIT` | `8192` | `torch._dynamo` per-function recompile limit. |
+
 ## Time-to-GPT-2 Leaderboard
 
 Presently, the main focus of development is on tuning the pretraining stage, which takes the most amount of compute. Inspired by the modded-nanogpt repo and to incentivise progress and community collaboration, nanochat maintains a leaderboard for a "GPT-2 speedrun", which is the wall-clock time required to train a nanochat model to GPT-2 grade capability, as measured by the DCLM CORE score. The [runs/speedrun.sh](runs/speedrun.sh) script always reflects the reference way to train GPT-2 grade model and talk to it. The current leaderboard looks as follows:
@@ -164,6 +221,11 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── optim.py                    # AdamW + Muon optimizer, 1GPU and distributed
 │   └── tokenizer.py                # BPE Tokenizer wrapper in style of GPT-4
 ├── pyproject.toml
+├── release
+│   └── hf
+│       ├── README.md               # Model card for the released checkpoint
+│       ├── generate.py             # Text-continuation CLI
+│       └── model.py                # Standalone torch-only forward pass
 ├── runs
 │   ├── miniseries.sh               # Miniseries training script
 │   ├── runcpu.sh                   # Small example of how to run on CPU/MPS
@@ -176,9 +238,14 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── chat_eval.py                # Chat model: eval tasks
 │   ├── chat_rl.py                  # Chat model: reinforcement learning
 │   ├── chat_sft.py                 # Chat model: train SFT
+│   ├── export_hf.py                # Publish: export a checkpoint as a HF release
 │   ├── infer_bench.py              # Inference: latency/throughput/VRAM bench
+│   ├── publish_hf.sh               # Publish: upload the release folder to the Hub
+│   ├── serve_base.py               # Inference: minimal local HTTP server
+│   ├── slice_train_log.py          # Publish: split a training log for archiving
 │   ├── tok_eval.py                 # Tokenizer: evaluate compression rate
-│   └── tok_train.py                # Tokenizer: train it
+│   ├── tok_train.py                # Tokenizer: train it
+│   └── verify_hf_export.py         # Publish: logits match the training checkpoint
 ├── tasks
 │   ├── arc.py                      # Multiple choice science questions
 │   ├── common.py                   # TaskMixture | TaskSequence

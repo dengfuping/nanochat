@@ -11,3 +11,7 @@ eval_bundle/
 # Local setup
 CLAUDE.md
 wandb/
+
+# Local training write-ups and article illustrations (never published to this fork)
+docs/
+illustrations/
