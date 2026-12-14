@@ -35,6 +35,8 @@ This is the checkpoint that closes the pipeline base -> SFT -> RL for this study
 | SFT | [`dengfuping/nanochat-1.4b-d24-sft`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-sft) | chat format, ChatCORE 0.2225 |
 | RL | **this repo** | GRPO on GSM8K, GSM8K 16.83%, ChatCORE 0.2375 |
 
+All three are grouped in the [nanochat 1.4B d24 collection](https://huggingface.co/collections/dengfuping/nanochat-14b-d24-6b1f8fcd1be747ba0b37cbfe).
+
 ## Results
 
 Deterministic sampling (`temperature 0`, `top_k 50`), same script for all three models:

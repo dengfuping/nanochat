@@ -34,6 +34,8 @@ weights, metrics and `generate.py` interface stay unambiguous:
 | SFT | [`dengfuping/nanochat-1.4b-d24-sft`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-sft) | chat format, ChatCORE 0.2225 |
 | RL | [`dengfuping/nanochat-1.4b-d24-rl`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-rl) | GRPO on GSM8K, GSM8K 16.83%, ChatCORE 0.2375 |
 
+All three are grouped in the [nanochat 1.4B d24 collection](https://huggingface.co/collections/dengfuping/nanochat-14b-d24-6b1f8fcd1be747ba0b37cbfe).
+
 ## Results
 
 | Metric | Value |
