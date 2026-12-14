@@ -14,6 +14,7 @@ The whole thing is made as efficient as possible.
 import torch
 import torch.nn.functional as F
 import signal
+import threading
 import warnings
 from contextlib import contextmanager
 from collections import deque
@@ -33,6 +34,15 @@ def timeout(duration, formula):
     signal.alarm(0)
 
 def eval_with_timeout(formula, max_time=3):
+    # SIGALRM can only be armed from the main thread, so a threaded caller (the web
+    # server) would otherwise get None for every expression and never see tool output.
+    if threading.current_thread() is not threading.main_thread():
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                return eval(formula, {"__builtins__": {}}, {})
+        except Exception:
+            return None
     try:
         with timeout(max_time, formula):
             with warnings.catch_warnings():
