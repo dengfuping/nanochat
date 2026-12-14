@@ -76,6 +76,40 @@ Notes for cards in this memory class:
   fork defaults to bf16 to halve that buffer; earlier bf16 runs looked ~0.02 CORE worse locally, but
   that was not a controlled A/B, so the released configuration stays on fp32.
 
+### SFT and chat evaluation
+
+The released checkpoint is the base model. A first SFT stage on top of it (from step 8352) is also
+done, to check the rest of the pipeline end to end:
+
+| | Value |
+| --- | --- |
+| Data | SmolTalk train 460K + MMLU `auxiliary_train` x3 + GSM8K train x4 = 789,759 rows |
+| Steps / tokens | 467 steps (~1 epoch), 489.7M tokens |
+| Time | 3h35m of training, 3h43m wall clock, same two cards |
+| Validation bpb | 0.4384 -> 0.2753 (2M tokens) |
+| Checkpoint | 4.23 GB model + 2 x 2.87 GB optimizer shards |
+
+`python -m scripts.chat_eval`, same five tasks for the base model and for SFT:
+
+| Task | Base | SFT |
+| --- | --- | --- |
+| ARC-Easy | 25.08% | 62.92% |
+| ARC-Challenge | 22.70% | 48.72% |
+| MMLU | 23.00% | 36.63% |
+| GSM8K | 0.00% | 3.18% |
+| HumanEval | 0.00% | 10.37% |
+| ChatCORE | -0.0113 | 0.2225 |
+
+The base model sits at or below the 25% random line on the multiple-choice tasks (it keeps writing
+prose instead of emitting a single letter) and passes nothing on GSM8K or HumanEval. ARC-Easy,
+ARC-Challenge and HumanEval are *not* in the SFT mixture, so those gains are instruction-following
+rather than memorisation; MMLU and GSM8K are repeated in the mixture (x3, x4) and should be read with
+that in mind. The SFT model answers in English only - a Chinese prompt decodes to replacement
+characters, because the mixture has no Chinese.
+
+This SFT stage is a pipeline check rather than part of the released artifact; its full training and
+evaluation logs are kept in the local round-3 write-up, which is not tracked in this repository.
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
