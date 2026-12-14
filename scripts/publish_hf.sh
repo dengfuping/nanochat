@@ -1,7 +1,7 @@
 #!/bin/bash
 # Publish the exported release folder to the Hugging Face Hub through the local proxy.
 #
-#   scripts/publish_hf.sh <repo_id> [--public]
+#   scripts/publish_hf.sh <repo_id> [--public] ["commit message"]
 #
 # Example:
 #   scripts/publish_hf.sh someone/nanochat-1.4b-d24            # private repo (default)
@@ -13,9 +13,17 @@
 
 set -euo pipefail
 
-REPO_ID="${1:?usage: publish_hf.sh <repo_id> [--public]}"
+REPO_ID="${1:?usage: publish_hf.sh <repo_id> [--public] [commit message]}"
 VISIBILITY="${2:-private}"
+# Accept both spellings: the usage line advertises --public, the comparison below
+# and the python helper expect the bare word.
+case "$VISIBILITY" in
+  public|--public) VISIBILITY=public ;;
+  private|--private) VISIBILITY=private ;;
+  *) echo "visibility must be --public or --private, got '$VISIBILITY'" >&2; exit 1 ;;
+esac
 RELEASE_DIR="${RELEASE_DIR:-/data/fuping.dfp/probe/hf_release/nanochat-1.4b-d24}"
+COMMIT_MSG="${3:-Add $(basename "$RELEASE_DIR")}"
 HF_BIN="${HF_BIN:-/data/fuping.dfp/workspace/nanochat/.venv/bin/hf}"
 PY_BIN="${PY_BIN:-/data/fuping.dfp/workspace/nanochat/.venv/bin/python}"
 
@@ -52,7 +60,7 @@ PY
 
 "$HF_BIN" upload "$REPO_ID" "$RELEASE_DIR" --repo-type model \
   --exclude "*.pyc" --exclude "__pycache__/*" \
-  --commit-message "Add nanochat d24 1.38B base model (step 8352, val bpb 0.6974, CORE 0.2586)"
+  --commit-message "$COMMIT_MSG"
 
 # Read back the upload: every LFS file must match its local sha256, and the repo
 # visibility must be what was asked for.
