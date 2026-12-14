@@ -23,6 +23,17 @@ This is a small, fully reproducible research checkpoint. On the CORE benchmark i
 scores 0.2586, slightly above GPT-2 (0.2565), while seeing ~360x less training
 data (8.8B vs ~3T tokens) at a comparable parameter count (1.38B vs 1.56B).
 
+## Model family
+
+This repo is the first of three stages. Each stage keeps its own repo so the
+weights, metrics and `generate.py` interface stay unambiguous:
+
+| Stage | Repo | What it adds |
+| --- | --- | --- |
+| Base | **this repo** | text continuation, CORE 0.2586 |
+| SFT | [`dengfuping/nanochat-1.4b-d24-sft`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-sft) | chat format, ChatCORE 0.2225 |
+| RL | [`dengfuping/nanochat-1.4b-d24-rl`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-rl) | GRPO on GSM8K, GSM8K 16.83%, ChatCORE 0.2375 |
+
 ## Results
 
 | Metric | Value |

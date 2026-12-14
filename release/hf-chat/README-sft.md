@@ -29,6 +29,14 @@ instead of continuing text.
 On the five-task chat evaluation used in this study, ChatCORE goes from **-0.0113**
 (base) to **0.2225**.
 
+## Model family
+
+| Stage | Repo | What it adds |
+| --- | --- | --- |
+| Base | [`dengfuping/nanochat-1.4b-d24`](https://huggingface.co/dengfuping/nanochat-1.4b-d24) | text continuation, CORE 0.2586 |
+| SFT | **this repo** | chat format, ChatCORE 0.2225 |
+| RL | [`dengfuping/nanochat-1.4b-d24-rl`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-rl) | GRPO on GSM8K, GSM8K 16.83%, ChatCORE 0.2375 |
+
 ## Results
 
 Deterministic sampling (`temperature 0`, `top_k 50`), same script for both models:

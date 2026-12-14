@@ -27,6 +27,14 @@ four evaluation tasks where they were.
 
 This is the checkpoint that closes the pipeline base -> SFT -> RL for this study.
 
+## Model family
+
+| Stage | Repo | What it adds |
+| --- | --- | --- |
+| Base | [`dengfuping/nanochat-1.4b-d24`](https://huggingface.co/dengfuping/nanochat-1.4b-d24) | text continuation, CORE 0.2586 |
+| SFT | [`dengfuping/nanochat-1.4b-d24-sft`](https://huggingface.co/dengfuping/nanochat-1.4b-d24-sft) | chat format, ChatCORE 0.2225 |
+| RL | **this repo** | GRPO on GSM8K, GSM8K 16.83%, ChatCORE 0.2375 |
+
 ## Results
 
 Deterministic sampling (`temperature 0`, `top_k 50`), same script for all three models:
