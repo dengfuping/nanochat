@@ -103,6 +103,9 @@ def test_cmath_answer_extraction():
     assert extract_answer("先算 3*7\n#### 21") == 21
     assert extract_answer("#### 1,234") == 1234
     assert extract_answer("#### 2.50") == 2.5
+    # chat models read 「#### 答案」 as a literal label before the number
+    assert extract_answer("#### 答案：45") == 45
+    assert extract_answer("#### 答案\n18") == 18
     # no marker means no answer, rather than a guess from stray digits
     assert extract_answer("21") is None
 

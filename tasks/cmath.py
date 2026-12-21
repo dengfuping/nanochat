@@ -23,7 +23,9 @@ from tasks.common import Task, download_task_file
 REPO_ID = "weitianwen/cmath"
 FILENAME = "cmath_test.jsonl"
 
-CMATH_RE = re.compile(r"####\s*(-?[0-9][0-9,]*(?:\.[0-9]+)?)")
+# Accept both the plain `#### 42` convention and literal readings of the Chinese
+# prompt (`#### 答案：42`, `#### 答案\n42`) that chat models produce.
+CMATH_RE = re.compile(r"####\s*(?:答案\s*[:：]?)?\s*(-?[0-9][0-9,]*(?:\.[0-9]+)?)")
 
 
 def normalize_answer(text):
