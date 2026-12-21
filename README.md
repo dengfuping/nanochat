@@ -177,6 +177,60 @@ Any SFT, RL or evaluation of this model must keep `NANOCHAT_TOKENIZER_DIR` point
 `tokenizer_zh48k`; the default `$NANOCHAT_BASE_DIR/tokenizer` is still the English 32k
 tokenizer used by the previously released checkpoints.
 
+### Bilingual SFT
+
+`chat_sft_checkpoints/d24a64r12zh48k` is a one-epoch SFT on top of base step 8640, with the
+English SFT mixture kept (SmolTalk trimmed to 250K rows) plus a Chinese instruction mixture
+behind `--zh-sft`:
+
+| | Value |
+| --- | --- |
+| Base / tokenizer | `base_checkpoints/d24a64r12zh48k` step 8640, `tokenizer_zh48k` |
+| English rows | SmolTalk 250K + MMLU `auxiliary_train` x3 (299,526) + GSM8K train x4 (29,892) = 579,418 |
+| Chinese rows | COIG-CQIA 44,693 + AlpacaGPT4Zh 42,677 + Belle 300K + SchoolMath 248,480 + Firefly 300K + GSM8K_zh 7,471 = 943,321 |
+| Mixture | 1,522,739 rows; ~327M English + ~150M Chinese tokens (~31% Chinese by token) |
+| Steps / compute | 455 steps (~1 epoch, 477M tokens); 2x L20, `--device-batch-size 8`, 216.62 min training (3h36m; wall ~3h44m), peak 39,349 MiB per card, 35.9k tok/s, MFU 74% |
+| Optimizer | fresh (`--load-optimizer 0`): the base was trained on one card, so its optimizer state is unsharded and cannot warm-start a two-card SFT run; `chat_sft.py` now checks sharding compatibility and warns/skips incompatible state instead of failing |
+| Validation bpb | English SmolTalk val (2M tokens): 0.4586 -> 0.3031 |
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy, chat template):
+
+| Task | Base chat | Bilingual SFT chat |
+| --- | --- | --- |
+| C-Eval (1,346) | 23.11% | 25.71% |
+| CMMLU (11,582) | 25.24% | 27.65% |
+| CMATH (1,098) | 0/100 on grade-1 subset | 17.67% (194/1,098; 47/100 on the same grade-1 subset) |
+| ARC-Easy | - | 58.96% |
+| ARC-Challenge | - | 46.67% |
+| MMLU | - | 35.57% |
+
+The Chinese gains are real but small: C-Eval/CMMLU move +2.4 to +2.6 points and remain
+near the 25% random line, while CMATH shows the model learned to follow the Chinese answer
+format and produce the `#### answer` marker that GSM8K_zh/SchoolMath teach. English
+categorical chat accuracy stays close to the earlier English-only SFT run (ARC/MMLU within
+about 1-4 points on a different base). `scripts.zh_eval.py` without the chat template is
+not the right SFT comparison: on the same held-out val its Chinese bpb rises 0.7477 ->
+0.8600 and its letter log-likelihood C-Eval/CMMLU falls 26.82% -> 23.92% / 25.16% -> 24.68%,
+because SFT shifts the model to chat-formatted answers. Replacement-char rate remains 0.0
+(0/20 samples), and Chinese samples still repeat and make factual errors. BELLE/Firefly were
+not decontaminated against C-Eval/CMMLU, so read the small multiple-choice gains with that
+caveat in mind.
+
+To reproduce:
+
+```bash
+export NANOCHAT_TOKENIZER_DIR=$NANOCHAT_BASE_DIR/tokenizer_zh48k
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 -m scripts.chat_sft -- \
+    --model-tag d24a64r12zh48k --model-step 8640 \
+    --device-batch-size 8 --zh-sft --smoltalk-rows 250000 \
+    --load-optimizer 0 \
+    --eval-every 100 --eval-tokens 2097152 --chatcore-every -1
+
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k -a C-Eval -b 8
+python -m scripts.zh_eval --source sft --model-tag d24a64r12zh48k \
+    --eval bpb,ceval,cmmu,sample
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -222,6 +276,8 @@ download ClimbMix through a proxy.
 | `scripts/zh_data.py` | Builds the Fineweb-Edu-Chinese-V2.1 `4_5` shards: `--split train` downloads source shards (the last file is reserved and skipped by the loader); `--split val` merges held-out source shard(s), defaulting to source shard 1000, into one packed val file with 32 row groups. Writes `sources.json`. |
 | `scripts/zh_eval.py` | Chinese evaluation for base/SFT/RL checkpoints: `bpb`, `ceval`, `cmmu`, `cmath`, `sample` (replacement-char rate). Never uses the chat template, so the numbers stay comparable across stages. |
 | `tasks/ceval.py`, `tasks/cmmu.py`, `tasks/cmath.py` | C-Eval/CMMLU multiple choice (0-shot letter loss, same protocol as CORE) and CMATH generative task. |
+| `tasks/zh_sft.py` | Chinese SFT datasets: COIG-CQIA (jsonl), AlpacaGPT4Zh, Belle, SchoolMath, Firefly and GSM8K_zh (Chinese GSM8K train split with `####` answers), all filtered/shuffled deterministically into SmolTalk-style conversations. |
+| `scripts/chat_sft.py` | Adds `--zh-sft`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows` for the bilingual mixture; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
 | `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
 | `tasks/common.py` | `download_task_file` for repos without a parquet export; `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
 | `tests/test_dataloader_mixture.py`, `tests/test_zh_data.py`, `tests/test_tasks.py` | Token-share pattern / interleaving / resume tests, val provenance guard tests, Chinese renderer and CMATH answer parsing tests. |
@@ -448,7 +504,8 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── gsm8k.py                    # 8K Grade School Math questions
 │   ├── humaneval.py                # Misnomer; Simple Python coding task
 │   ├── mmlu.py                     # Multiple choice questions, broad topics
-│   └── smoltalk.py                 # Conglomerate dataset of SmolTalk from HF
+│   ├── smoltalk.py                 # Conglomerate dataset of SmolTalk from HF
+│   └── zh_sft.py                   # Chinese SFT instruction datasets
 ├── tests
 │   ├── test_attention_fallback.py  # FA3/SDPA attention fallback
 │   ├── test_dataloader_mixture.py  # Multi-corpus token-share mixture + resume

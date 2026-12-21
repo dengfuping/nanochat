@@ -29,6 +29,7 @@ from tasks.common import TaskMixture
 from tasks.gsm8k import GSM8K
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
+from tasks.zh_sft import AlpacaGPT4Zh, Belle, COIGCQIA, Firefly, GSM8KZh, SchoolMath
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -64,6 +65,10 @@ parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max pro
 # Data mixture
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
 parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
+parser.add_argument("--smoltalk-rows", type=int, default=-1, help="use only the first N SmolTalk train rows (-1 = all)")
+parser.add_argument("--zh-sft", action="store_true", help="add the Chinese instruction mixture (COIG-CQIA, AlpacaGPT4Zh, Belle, SchoolMath, Firefly, GSM8KZh)")
+parser.add_argument("--zh-belle-rows", type=int, default=300000, help="rows sampled from Belle train_0.5M_CN when --zh-sft is on")
+parser.add_argument("--zh-firefly-rows", type=int, default=300000, help="rows sampled from firefly-train-1.1M when --zh-sft is on")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -135,16 +140,54 @@ optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_
 # Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
 # pretrained values. Since pretraining warmdown brings LRs to ~0, we must save and
 # restore our fresh SFT LRs after loading.
+def optimizer_state_is_compatible(optimizer, optimizer_data):
+    """Check that a saved optimizer state matches this run's sharding/world size."""
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    saved_state = optimizer_data.get("state", {})
+    saved_groups = optimizer_data.get("param_groups", [])
+    if len(saved_groups) != len(optimizer.param_groups):
+        return False
+    for group, saved_group in zip(optimizer.param_groups, saved_groups):
+        if group["kind"] != saved_group.get("kind"):
+            return False
+        if group["kind"] == "adamw":
+            # sharded state is only used for large params when world_size > 1
+            for param_id, param in zip(saved_group["params"], group["params"]):
+                state = saved_state.get(param_id)
+                if not state:
+                    continue
+                is_small = world_size == 1 or param.numel() < 1024
+                expected_shape = tuple(param.shape) if is_small else (param.shape[0] // world_size, *param.shape[1:])
+                for key in ("exp_avg", "exp_avg_sq"):
+                    tensor = state.get(key)
+                    if tensor is not None and tuple(tensor.shape) != expected_shape:
+                        return False
+        elif group["kind"] == "muon":
+            # Muon state lives on the group's first param and is chunked across ranks
+            state = saved_state.get(saved_group["params"][0])
+            if not state:
+                continue
+            num_params = len(group["params"])
+            chunk_size = num_params if world_size == 1 else (num_params + world_size - 1) // world_size
+            for key in ("momentum_buffer", "second_momentum_buffer"):
+                tensor = state.get(key)
+                if tensor is not None and tensor.shape[0] != chunk_size:
+                    return False
+    return True
+
 base_dir = get_base_dir()
 if args.load_optimizer:
     optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
     if optimizer_data is not None:
-        base_lrs = [group["lr"] for group in optimizer.param_groups]
-        optimizer.load_state_dict(optimizer_data)
-        del optimizer_data
-        for group, base_lr in zip(optimizer.param_groups, base_lrs):
-            group["lr"] = base_lr
-        print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
+        if optimizer_state_is_compatible(optimizer, optimizer_data):
+            base_lrs = [group["lr"] for group in optimizer.param_groups]
+            optimizer.load_state_dict(optimizer_data)
+            del optimizer_data
+            for group, base_lr in zip(optimizer.param_groups, base_lrs):
+                group["lr"] = base_lr
+            print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
+        else:
+            print0("WARNING: optimizer checkpoint sharding does not match this run (e.g. single-card base -> multi-card SFT), starting with fresh optimizer")
     else:
         print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
 
@@ -159,13 +202,30 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
+smoltalk_stop = args.smoltalk_rows if args.smoltalk_rows > 0 else None
 train_tasks = [
-    SmolTalk(split="train"), # 460K rows of general conversations
+    SmolTalk(split="train", stop=smoltalk_stop), # 460K rows of general conversations
     *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
     *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
 ]
+if args.zh_sft:
+    # Chinese instruction data keeps the English mixture in place so English chat
+    # ability is not forgotten; row caps pick deterministic shuffled slices.
+    train_tasks += [
+        COIGCQIA(), # 44.7K human/community instructions (long-form)
+        AlpacaGPT4Zh(), # 42.7K GPT-4 translated Alpaca
+        Belle(stop=args.zh_belle_rows) if args.zh_belle_rows > 0 else Belle(),
+        SchoolMath(), # 248K Chinese math with reasoning
+        Firefly(stop=args.zh_firefly_rows) if args.zh_firefly_rows > 0 else Firefly(),
+        GSM8KZh(), # 7.5K Chinese GSM8K train rows with #### answers
+    ]
 train_dataset = TaskMixture(train_tasks)
-print0(f"Training mixture: {len(train_dataset):,} rows (MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs})")
+mixture_summary = f"MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs}"
+if smoltalk_stop is not None:
+    mixture_summary += f", SmolTalk first {smoltalk_stop:,}"
+if args.zh_sft:
+    mixture_summary += f", Chinese SFT (Belle {args.zh_belle_rows:,}, Firefly {args.zh_firefly_rows:,})"
+print0(f"Training mixture: {len(train_dataset):,} rows ({mixture_summary})")
 val_dataset = TaskMixture([
     SmolTalk(split="test"), # 24K rows in test set
     MMLU(subset="all", split="test", stop=5200), # 14K rows in test set, use only 5.2K to match the train ratios

@@ -9,6 +9,7 @@ import numpy as np
 import pyarrow as pa
 from tasks.common import Task, TaskMixture, HubDataset, render_mc, render_mc_zh
 from tasks.cmath import extract_answer, normalize_answer
+from tasks.zh_sft import format_gsm8k_zh, join_instruction, text_conversation
 
 
 class ToyTask(Task):
@@ -111,3 +112,26 @@ def test_cmath_answer_normalization():
     assert normalize_answer("18") == normalize_answer("18.0")
     assert normalize_answer(" 7 ") == 7
     assert normalize_answer("12,000") == 12000
+
+
+def test_zh_sft_instruction_input_joining():
+    # a separate input field becomes a second paragraph of the user turn
+    assert join_instruction(" 题目：1+1", " 已知 a=1 ") == "题目：1+1\n已知 a=1"
+    assert join_instruction("翻译：", "") == "翻译："
+    assert join_instruction("", "只有输入") == "只有输入"
+
+
+def test_zh_sft_gsm8k_conversation_format():
+    conversation = format_gsm8k_zh(
+        {"question_zh": "小明有 8 个苹果，吃了 3 个，还剩几个？",
+         "answer_zh": "8 - 3 = 5", "answer_only": "5"}
+    )
+    messages = conversation["messages"]
+    assert messages[0]["role"] == "user"
+    assert "#### 答案" in messages[0]["content"]
+    assert messages[0]["content"].endswith("小明有 8 个苹果，吃了 3 个，还剩几个？")
+    assert messages[1]["role"] == "assistant"
+    assert messages[1]["content"] == "8 - 3 = 5\n#### 5"
+    # rows without a Chinese translation are skipped rather than trained on blanks
+    assert format_gsm8k_zh({"question_zh": "q", "answer_zh": None, "answer_only": "5"}) is None
+    assert text_conversation("u", "a")["messages"][1] == {"role": "assistant", "content": "a"}
