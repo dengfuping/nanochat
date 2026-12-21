@@ -30,6 +30,7 @@ from tasks.gsm8k import GSM8K
 from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from tasks.zh_sft import AlpacaGPT4Zh, Belle, COIGCQIA, Firefly, GSM8KZh, SchoolMath
+from tasks.zh_mcq import ChineseMCQ
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -39,8 +40,10 @@ parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('d
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
 # Model loading
-parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
-parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
+parser.add_argument("--model-tag", type=str, default=None, help="model tag for the output checkpoint directory (also the init tag unless --init-model-tag is given)")
+parser.add_argument("--model-step", type=int, default=None, help="step to load from the init checkpoint")
+parser.add_argument("--init-source", type=str, default="base", choices=["base", "sft", "rl"], help="checkpoint family to initialize from (base|sft|rl)")
+parser.add_argument("--init-model-tag", type=str, default=None, help="model tag to load when it differs from the output --model-tag (e.g. continue SFT from an SFT checkpoint)")
 parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="number of optimization steps (-1 = full epoch)")
@@ -65,10 +68,18 @@ parser.add_argument("--chatcore-max-sample", type=int, default=24, help="max pro
 # Data mixture
 parser.add_argument("--mmlu-epochs", type=int, default=3, help="number of epochs of MMLU in training mixture (teaches Multiple Choice)")
 parser.add_argument("--gsm8k-epochs", type=int, default=4, help="number of epochs of GSM8K in training mixture (teaches Math and Tool Use)")
+parser.add_argument("--mmlu-rows", type=int, default=-1, help="rows per MMLU epoch (-1 = all)")
+parser.add_argument("--gsm8k-rows", type=int, default=-1, help="rows per GSM8K epoch (-1 = all)")
 parser.add_argument("--smoltalk-rows", type=int, default=-1, help="use only the first N SmolTalk train rows (-1 = all)")
+parser.add_argument("--coig-rows", type=int, default=-1, help="rows sampled from COIG-CQIA when --zh-sft is on (-1 = all)")
+parser.add_argument("--alpaca-rows", type=int, default=-1, help="rows sampled from AlpacaGPT4Zh when --zh-sft is on (-1 = all)")
+parser.add_argument("--school-math-rows", type=int, default=-1, help="rows sampled from SchoolMath when --zh-sft is on (-1 = all)")
+parser.add_argument("--gsm8k-zh-rows", type=int, default=-1, help="rows sampled from GSM8K_zh when --zh-sft is on (-1 = all)")
 parser.add_argument("--zh-sft", action="store_true", help="add the Chinese instruction mixture (COIG-CQIA, AlpacaGPT4Zh, Belle, SchoolMath, Firefly, GSM8KZh)")
 parser.add_argument("--zh-belle-rows", type=int, default=300000, help="rows sampled from Belle train_0.5M_CN when --zh-sft is on")
 parser.add_argument("--zh-firefly-rows", type=int, default=300000, help="rows sampled from firefly-train-1.1M when --zh-sft is on")
+parser.add_argument("--zh-mcq", action="store_true", help="add the decontaminated Chinese multiple-choice mix (render_mc_zh format)")
+parser.add_argument("--zh-mcq-repeats", type=int, default=1, help="repeat the Chinese MCQ task this many times (oversample the small set)")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -96,7 +107,8 @@ if not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
 
 # Load the model and tokenizer
-model, tokenizer, meta = load_model("base", device, phase="train", model_tag=args.model_tag, step=args.model_step)
+init_tag = args.init_model_tag or args.model_tag
+model, tokenizer, meta = load_model(args.init_source, device, phase="train", model_tag=init_tag, step=args.model_step)
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
 pretrain_user_config = meta.get("user_config", {})
@@ -177,7 +189,7 @@ def optimizer_state_is_compatible(optimizer, optimizer_data):
 
 base_dir = get_base_dir()
 if args.load_optimizer:
-    optimizer_data = load_optimizer_state("base", device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
+    optimizer_data = load_optimizer_state(args.init_source, device, rank=ddp_rank, model_tag=init_tag, step=args.model_step)
     if optimizer_data is not None:
         if optimizer_state_is_compatible(optimizer, optimizer_data):
             base_lrs = [group["lr"] for group in optimizer.param_groups]
@@ -203,28 +215,36 @@ for group in optimizer.param_groups:
 
 # SFT data mixture and DataLoader
 smoltalk_stop = args.smoltalk_rows if args.smoltalk_rows > 0 else None
+mmlu_stop = args.mmlu_rows if args.mmlu_rows > 0 else None
+gsm8k_stop = args.gsm8k_rows if args.gsm8k_rows > 0 else None
 train_tasks = [
     SmolTalk(split="train", stop=smoltalk_stop), # 460K rows of general conversations
-    *[MMLU(subset="all", split="auxiliary_train") for _ in range(args.mmlu_epochs)], # 100K rows per epoch
-    *[GSM8K(subset="main", split="train") for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
+    *[MMLU(subset="all", split="auxiliary_train", stop=mmlu_stop) for _ in range(args.mmlu_epochs)], # 100K rows per epoch
+    *[GSM8K(subset="main", split="train", stop=gsm8k_stop) for _ in range(args.gsm8k_epochs)], # 8K rows per epoch
 ]
 if args.zh_sft:
     # Chinese instruction data keeps the English mixture in place so English chat
     # ability is not forgotten; row caps pick deterministic shuffled slices.
     train_tasks += [
-        COIGCQIA(), # 44.7K human/community instructions (long-form)
-        AlpacaGPT4Zh(), # 42.7K GPT-4 translated Alpaca
+        COIGCQIA(stop=args.coig_rows if args.coig_rows > 0 else None), # 44.7K human/community instructions (long-form)
+        AlpacaGPT4Zh(stop=args.alpaca_rows if args.alpaca_rows > 0 else None), # 42.7K GPT-4 translated Alpaca
         Belle(stop=args.zh_belle_rows) if args.zh_belle_rows > 0 else Belle(),
-        SchoolMath(), # 248K Chinese math with reasoning
+        SchoolMath(stop=args.school_math_rows if args.school_math_rows > 0 else None), # 248K Chinese math with reasoning
         Firefly(stop=args.zh_firefly_rows) if args.zh_firefly_rows > 0 else Firefly(),
-        GSM8KZh(), # 7.5K Chinese GSM8K train rows with #### answers
+        GSM8KZh(stop=args.gsm8k_zh_rows if args.gsm8k_zh_rows > 0 else None), # 7.5K Chinese GSM8K train rows with #### answers
     ]
+if args.zh_mcq:
+    # small decontaminated set: reuse one task object so the copies share the parse/decontam work
+    mcq_task = ChineseMCQ()
+    train_tasks += [mcq_task] * max(1, args.zh_mcq_repeats)
 train_dataset = TaskMixture(train_tasks)
 mixture_summary = f"MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs}"
 if smoltalk_stop is not None:
     mixture_summary += f", SmolTalk first {smoltalk_stop:,}"
 if args.zh_sft:
     mixture_summary += f", Chinese SFT (Belle {args.zh_belle_rows:,}, Firefly {args.zh_firefly_rows:,})"
+if args.zh_mcq:
+    mixture_summary += f", Chinese MCQ x{max(1, args.zh_mcq_repeats)}"
 print0(f"Training mixture: {len(train_dataset):,} rows ({mixture_summary})")
 val_dataset = TaskMixture([
     SmolTalk(split="test"), # 24K rows in test set

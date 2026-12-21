@@ -10,6 +10,7 @@ import json
 import shutil
 import random
 import urllib.request
+import urllib.parse
 
 import numpy as np
 import pyarrow as pa
@@ -95,11 +96,11 @@ def download_task_file(repo_id, filename, subset="raw"):
     filepath = os.path.join(target_dir, filename)
     if os.path.exists(filepath):
         return filepath
-    os.makedirs(target_dir, exist_ok=True)
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
     with FileLock(filepath + ".lock"):
         # only one rank downloads, the others block on the lock and then see the file
         if not os.path.exists(filepath):
-            url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{filename}"
+            url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{urllib.parse.quote(filename)}"
             print(f"Downloading {url} ...")
             temp_path = filepath + ".tmp"
             with urllib.request.urlopen(url) as response, open(temp_path, "wb") as f:

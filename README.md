@@ -231,6 +231,71 @@ python -m scripts.zh_eval --source sft --model-tag d24a64r12zh48k \
     --eval bpb,ceval,cmmu,sample
 ```
 
+### Chinese multiple-choice follow-up (`d24a64r12zh48k-mcq`)
+
+Stage 1 still sat near the 25% random line on C-Eval/CMMLU because its mixture had no
+multiple-choice format supervision. Stage 2 continues from the stage-1 SFT checkpoint (step 455)
+and adds decontaminated Chinese multiple-choice rows in the exact `render_mc_zh` format
+`chat_eval` uses, with a compact refresher of the English and Chinese instruction mixture:
+
+| | Value |
+| --- | --- |
+| Initialization | `chatsft_checkpoints/d24a64r12zh48k` step 455 (`--init-source sft --init-model-tag d24a64r12zh48k --init-lr-frac 0.5`); stage-1 two-rank optimizer state warm-starts cleanly |
+| Output | `chatsft_checkpoints/d24a64r12zh48k-mcq`, step 42 |
+| Chinese MCQ (`tasks/zh_mcq.py`) | COIG-CQIA exam 1,878 + RainPPR/gaokao-dataset 1,366 + Chinese-Logic-Multiple-Choice 482 + TCM sample 1,000 = **4,726 rows** after dropping 612 rows that share a 13-char shingle with C-Eval val or CMMLU test questions+choices |
+| Refresher mixture | SmolTalk 8K + MMLU 10K + GSM8K 7.5K (English) + COIG-CQIA 8K + AlpacaGPT4Zh 8K + Belle 30K + SchoolMath 20K + Firefly 20K + GSM8K_zh 7.5K (Chinese) |
+| Mixture | 237,094 rows including `ChineseMCQ x25` oversampling; ~42 steps (~1 epoch), 2x L20, 15.57 min training (wall ~22.5 min), 35.9k tok/s, MFU 74%, peak 39,349 MiB |
+| Validation bpb | English SmolTalk val (2M tokens): 0.3031 -> 0.3172 |
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy, chat template):
+
+| Task | Base chat | Stage-1 SFT chat | Stage-2 MCQ SFT chat |
+| --- | --- | --- | --- |
+| C-Eval (1,346) | 23.11% | 25.71% | **30.09%** |
+| CMMLU (11,582) | 25.24% | 27.65% | **31.32%** |
+| CMATH (1,098) | 0/1,098 (m=64 full) | 17.67% (194) | **21.22%** (233) |
+
+Full English ChatCORE (2-GPU DDP evaluation):
+
+| Task | English-only SFT (`d24a64r12`, 32k) | Stage-1 bilingual SFT | Stage-2 MCQ SFT |
+| --- | --- | --- | --- |
+| ARC-Easy | 62.92% | 58.96% | 56.99% |
+| ARC-Challenge | 48.72% | 46.67% | 45.39% |
+| MMLU | 36.63% | 35.57% | 34.92% |
+| GSM8K | 3.18% | 10.31% | 12.21% |
+| HumanEval | 10.37% | 6.10% | 0.61% |
+| ChatCORE | 0.2225 | 0.2093 | 0.1918 |
+
+The decontaminated MCQ stage moves C-Eval/CMMLU/CMATH up by +4.4 / +3.7 / +3.5 points over
+stage 1, confirming the format supervision is what was missing, while still staying below 32%.
+English GSM8K rises to 12.21% (vs 3.18% for the English-only SFT baseline) but HumanEval drops
+to 0.61% and ChatCORE falls from 0.2093 to 0.1918: the stage-2 refresher has no code data, the
+bilingual base has ~2.7B Chinese tokens, and HumanEval has only 164 problems so its swing is
+noisy, but code ability is clearly the weak spot when cutting English general rows. The 4,726
+MCQ rows are oversampled 25x; they are filtered against C-Eval/CMMLU by 13-char shingles, so
+the gain is not verbatim question leakage, though near-duplicate exam items remain a caveat.
+
+To reproduce:
+
+```bash
+export NANOCHAT_TOKENIZER_DIR=$NANOCHAT_BASE_DIR/tokenizer_zh48k
+CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node=2 -m scripts.chat_sft -- \
+    --model-tag d24a64r12zh48k-mcq --init-source sft \
+    --init-model-tag d24a64r12zh48k --model-step 455 \
+    --max-seq-len 2048 --device-batch-size 8 --total-batch-size 1048576 \
+    --embedding-lr 0.3 --unembedding-lr 0.008 --matrix-lr 0.02 \
+    --init-lr-frac 0.5 --load-optimizer 1 \
+    --zh-sft --smoltalk-rows 8000 --mmlu-epochs 1 --mmlu-rows 10000 --gsm8k-epochs 1 \
+    --coig-rows 8000 --alpaca-rows 8000 --zh-belle-rows 30000 \
+    --school-math-rows 20000 --zh-firefly-rows 20000 --gsm8k-zh-rows -1 \
+    --zh-mcq --zh-mcq-repeats 25 \
+    --eval-every 20 --eval-tokens 2097152 --chatcore-every -1
+
+torchrun --standalone --nproc_per_node=2 -m scripts.chat_eval -- \
+    -i sft -g d24a64r12zh48k-mcq \
+    -a "C-Eval|CMMLU|CMATH" -b 8 -m 512
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -277,10 +342,11 @@ download ClimbMix through a proxy.
 | `scripts/zh_eval.py` | Chinese evaluation for base/SFT/RL checkpoints: `bpb`, `ceval`, `cmmu`, `cmath`, `sample` (replacement-char rate). Never uses the chat template, so the numbers stay comparable across stages. |
 | `tasks/ceval.py`, `tasks/cmmu.py`, `tasks/cmath.py` | C-Eval/CMMLU multiple choice (0-shot letter loss, same protocol as CORE) and CMATH generative task. |
 | `tasks/zh_sft.py` | Chinese SFT datasets: COIG-CQIA (jsonl), AlpacaGPT4Zh, Belle, SchoolMath, Firefly and GSM8K_zh (Chinese GSM8K train split with `####` answers), all filtered/shuffled deterministically into SmolTalk-style conversations. |
-| `scripts/chat_sft.py` | Adds `--zh-sft`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows` for the bilingual mixture; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
+| `tasks/zh_mcq.py` | Decontaminated Chinese multiple-choice task: parses single-answer A-D rows from COIG-CQIA exam, RainPPR/gaokao-dataset (164 JSONL files), Chinese-Logic-Multiple-Choice and a TCM sample, renders them with `render_mc_zh`, and drops rows sharing a 13-char shingle with C-Eval val or CMMLU test question+choices. |
+| `scripts/chat_sft.py` | Adds `--zh-sft`, `--zh-mcq`, `--zh-mcq-repeats`, `--init-source`, `--init-model-tag` and per-task row caps (`--mmlu-rows`, `--gsm8k-rows`, `--coig-rows`, `--alpaca-rows`, `--school-math-rows`, `--gsm8k-zh-rows`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows`) for the bilingual stage-1 and stage-2 mixtures; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
 | `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
-| `tasks/common.py` | `download_task_file` for repos without a parquet export; `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
-| `tests/test_dataloader_mixture.py`, `tests/test_zh_data.py`, `tests/test_tasks.py` | Token-share pattern / interleaving / resume tests, val provenance guard tests, Chinese renderer and CMATH answer parsing tests. |
+| `tasks/common.py` | `download_task_file` for repos without a parquet export (supports nested paths and URL encoding for the gaokao JSONL tree); `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
+| `tests/test_dataloader_mixture.py`, `tests/test_zh_data.py`, `tests/test_zh_mcq.py`, `tests/test_tasks.py` | Token-share pattern / interleaving / resume tests, val provenance guard tests, MCQ parser/decontamination tests, Chinese renderer and CMATH answer parsing tests. |
 
 ### Hugging Face export and local serving
 
@@ -505,6 +571,7 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── humaneval.py                # Misnomer; Simple Python coding task
 │   ├── mmlu.py                     # Multiple choice questions, broad topics
 │   ├── smoltalk.py                 # Conglomerate dataset of SmolTalk from HF
+│   ├── zh_mcq.py                   # Chinese multiple-choice SFT data (decontaminated)
 │   └── zh_sft.py                   # Chinese SFT instruction datasets
 ├── tests
 │   ├── test_attention_fallback.py  # FA3/SDPA attention fallback
@@ -514,7 +581,8 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── test_optim.py               # MuonAdamW optimizer (needs GPU)
 │   ├── test_tasks.py               # Task slicing, mixtures, HubDataset
 │   ├── test_tokenizer.py           # BPE round-trips, chat rendering
-│   └── test_zh_data.py             # Held-out Chinese val provenance guard
+│   ├── test_zh_data.py             # Held-out Chinese val provenance guard
+│   └── test_zh_mcq.py              # Chinese MCQ parsing / decontamination
 └── uv.lock
 ```
 
