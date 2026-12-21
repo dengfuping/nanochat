@@ -31,6 +31,7 @@ from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from tasks.zh_sft import AlpacaGPT4Zh, Belle, COIGCQIA, Firefly, GSM8KZh, SchoolMath
 from tasks.zh_mcq import ChineseMCQ
+from tasks.code_sft import CodeAlpaca, PythonCode18k
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -39,6 +40,8 @@ parser = argparse.ArgumentParser(description="Supervised fine-tuning (SFT) the m
 parser.add_argument("--run", type=str, default="dummy", help="wandb run name ('dummy' disables wandb logging)")
 # Runtime
 parser.add_argument("--device-type", type=str, default="", help="cuda|cpu|mps (empty = autodetect)")
+parser.add_argument("--activation-checkpointing", action="store_true", help="recompute each block in backward to lower activation memory")
+parser.add_argument("--muon-momentum-offload", action="store_true", help="keep Muon momentum in pinned host memory")
 # Model loading
 parser.add_argument("--model-tag", type=str, default=None, help="model tag for the output checkpoint directory (also the init tag unless --init-model-tag is given)")
 parser.add_argument("--model-step", type=int, default=None, help="step to load from the init checkpoint")
@@ -80,6 +83,10 @@ parser.add_argument("--zh-belle-rows", type=int, default=300000, help="rows samp
 parser.add_argument("--zh-firefly-rows", type=int, default=300000, help="rows sampled from firefly-train-1.1M when --zh-sft is on")
 parser.add_argument("--zh-mcq", action="store_true", help="add the decontaminated Chinese multiple-choice mix (render_mc_zh format)")
 parser.add_argument("--zh-mcq-repeats", type=int, default=1, help="repeat the Chinese MCQ task this many times (oversample the small set)")
+parser.add_argument("--en-code", action="store_true", help="add English code instruction data (CodeAlpaca-20k + PythonCode18k)")
+parser.add_argument("--en-code-repeats", type=int, default=1, help="repeat the English code task this many times")
+parser.add_argument("--en-code-alpaca-rows", type=int, default=-1, help="rows from CodeAlpaca-20k when --en-code is on (-1 = all)")
+parser.add_argument("--en-code-python-rows", type=int, default=-1, help="rows from PythonCode18k when --en-code is on (-1 = all)")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -132,6 +139,9 @@ for name, fallback, source in [
         print0(f"Using {name}={arg_val}")
 
 orig_model = model
+model.gradient_checkpointing = args.activation_checkpointing
+if args.activation_checkpointing:
+    print0("✓ Activation checkpointing enabled")
 model = torch.compile(model, dynamic=False)
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
@@ -146,7 +156,7 @@ token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 # Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
-optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
+optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0, momentum_offload=args.muon_momentum_offload)
 
 # Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
 # Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
@@ -237,6 +247,13 @@ if args.zh_mcq:
     # small decontaminated set: reuse one task object so the copies share the parse/decontam work
     mcq_task = ChineseMCQ()
     train_tasks += [mcq_task] * max(1, args.zh_mcq_repeats)
+if args.en_code:
+    code_tasks = [
+        CodeAlpaca(stop=args.en_code_alpaca_rows if args.en_code_alpaca_rows > 0 else None),
+        PythonCode18k(stop=args.en_code_python_rows if args.en_code_python_rows > 0 else None),
+    ]
+    for _ in range(max(1, args.en_code_repeats)):
+        train_tasks += code_tasks
 train_dataset = TaskMixture(train_tasks)
 mixture_summary = f"MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs}"
 if smoltalk_stop is not None:
@@ -245,6 +262,8 @@ if args.zh_sft:
     mixture_summary += f", Chinese SFT (Belle {args.zh_belle_rows:,}, Firefly {args.zh_firefly_rows:,})"
 if args.zh_mcq:
     mixture_summary += f", Chinese MCQ x{max(1, args.zh_mcq_repeats)}"
+if args.en_code:
+    mixture_summary += f", English code x{max(1, args.en_code_repeats)}"
 print0(f"Training mixture: {len(train_dataset):,} rows ({mixture_summary})")
 val_dataset = TaskMixture([
     SmolTalk(split="test"), # 24K rows in test set
