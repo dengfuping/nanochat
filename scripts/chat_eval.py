@@ -21,6 +21,9 @@ from tasks.humaneval import HumanEval
 from tasks.mmlu import MMLU
 from tasks.arc import ARC
 from tasks.gsm8k import GSM8K
+from tasks.ceval import CEval
+from tasks.cmmu import CMMLU
+from tasks.cmath import CMATH
 
 # -----------------------------------------------------------------------------
 # Generative evaluation loop (we go one problem at a time, sample, evaluate)
@@ -163,6 +166,11 @@ def run_chat_eval(task_name, model, tokenizer, engine,
         'ARC-Easy': partial(ARC, subset="ARC-Easy", split="test"),
         'ARC-Challenge': partial(ARC, subset="ARC-Challenge", split="test"),
         'GSM8K': partial(GSM8K, subset="main", split="test"),
+        # Chinese tasks, opt-in via -a. They are deliberately kept out of `all_tasks`
+        # below so that the reported ChatCORE stays the English-only metric.
+        'C-Eval': partial(CEval, subset="all", split="val"),
+        'CMMLU': partial(CMMLU, subset="all", split="test"),
+        'CMATH': partial(CMATH, subset="test", split="test"),
     }[task_name]
     task_object = task_module()
     # Run the evaluation
@@ -206,6 +214,9 @@ if __name__ == "__main__":
         'MMLU': 0.25, # multiple choice 1 of 4 => 25%
         'GSM8K': 0.0, # open-ended => 0%
         'HumanEval': 0.0, # open-ended => 0%
+        'C-Eval': 0.25, # multiple choice 1 of 4 => 25%
+        'CMMLU': 0.25, # multiple choice 1 of 4 => 25%
+        'CMATH': 0.0, # open-ended => 0%
     }
     task_names = all_tasks if args.task_name is None else args.task_name.split('|')
 

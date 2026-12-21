@@ -19,21 +19,22 @@ https://github.com/karpathy/nanochat/blob/3c3a3d7/nanochat/dataloader.py#L78-L11
 import torch
 import pyarrow.parquet as pq
 
-from nanochat.common import get_dist_info
+from nanochat.common import get_dist_info, print0
 from nanochat.dataset import list_parquet_files
 
-def _document_batches(split, resume_state_dict, tokenizer_batch_size):
+def _document_batches(split, resume_state_dict, tokenizer_batch_size, data_dir=None):
     """
     Infinite iterator over document batches (list of text strings) from parquet files.
 
-    Handles DDP sharding and approximate resume. Each yield is (text_batch, (pq_idx, rg_idx, epoch))
-    where text_batch is a list of document strings, indices track position for resumption,
-    and epoch counts how many times we've cycled through the dataset (starts at 1).
+    Handles DDP sharding and approximate resume. Each yield is (text_batch, state_dict)
+    where text_batch is a list of document strings, and state_dict tracks (pq_idx, rg_idx)
+    position for resumption plus epoch (how many times we've cycled through the dataset,
+    starts at 1). The state is opaque to the caller so a mixture of corpora can nest it.
     """
     ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
 
     warn_on_legacy = ddp_rank == 0 and split == "train" # rank 0 on train split will warn on legacy
-    parquet_paths = list_parquet_files(warn_on_legacy=warn_on_legacy)
+    parquet_paths = list_parquet_files(data_dir, warn_on_legacy=warn_on_legacy)
     assert len(parquet_paths) != 0, "No dataset parquet files found, did you run dataset.py?"
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
 
@@ -64,18 +65,125 @@ def _document_batches(split, resume_state_dict, tokenizer_batch_size):
                 rg = pf.read_row_group(rg_idx)
                 batch = rg.column('text').to_pylist()
                 for i in range(0, len(batch), tokenizer_batch_size):
-                    yield batch[i:i+tokenizer_batch_size], (pq_idx, rg_idx, epoch)
+                    yield batch[i:i+tokenizer_batch_size], {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
                 rg_idx += ddp_world_size
             pq_idx += 1
         first_pass = False
         epoch += 1
 
 
+def _corpus_tokens_per_doc(tokenizer, data_dir, split, max_tokens, sample_docs=1024,
+                           file_samples=8, tokenizer_threads=8):
+    """
+    Mean number of tokens a document from this corpus contributes to a packed row.
+
+    The best-fit packer never trains on more than `max_tokens` tokens from one document
+    (it crops the rest), so clamp there: without the clamp the Chinese token share would
+    be overestimated and the realized mixture would drift away from the requested one.
+
+    Both file and row group are sampled with a stride: document lengths vary a lot across
+    a corpus, and a single row group from the first shard under-predicted the Chinese
+    share by enough to land a 30% mix at 37% in a 327k-token check.
+    """
+    parquet_paths = list_parquet_files(data_dir)
+    parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
+    assert len(parquet_paths) != 0, f"No parquet files in {data_dir}"
+    file_stride = max(1, len(parquet_paths) // file_samples)
+    file_paths = parquet_paths[::file_stride][:file_samples]
+    per_sample = max(1, sample_docs // (len(file_paths) * 3))
+
+    docs = []
+    for filepath in file_paths:
+        pf = pq.ParquetFile(filepath)
+        for rg_idx in sorted({0, pf.num_row_groups // 2, pf.num_row_groups - 1}):
+            docs.extend(pf.read_row_group(rg_idx).column('text').to_pylist()[:per_sample])
+    docs = docs[:sample_docs]
+    token_lists = tokenizer.encode(docs, num_threads=tokenizer_threads)
+    return sum(min(len(tokens), max_tokens) for tokens in token_lists) / len(token_lists)
+
+def _mixture_batch_pattern(token_shares, tokens_per_doc, period=1000):
+    """
+    Turn requested token shares into a repeating pattern of corpus indices.
+
+    A batch of documents is a fixed number of documents, not a fixed number of tokens,
+    and the corpora have very different tokens per document, so the batch share is
+    proportional to token_share / tokens_per_doc. The integer counts are distributed
+    evenly over the period with smooth weighted round-robin, which keeps the languages
+    interleaved at a step-sized granularity instead of alternating in long blocks.
+    """
+    raw = [share / tpd for share, tpd in zip(token_shares, tokens_per_doc)]
+    total = sum(raw)
+    scaled = [value / total * period for value in raw]
+    counts = [int(value) for value in scaled]
+    by_remainder = sorted(range(len(scaled)), key=lambda i: scaled[i] - counts[i], reverse=True)
+    for i in by_remainder[:period - sum(counts)]:
+        counts[i] += 1
+    assert all(count > 0 for count in counts), f"mixture period too short for these shares: {counts}"
+
+    pattern = []
+    current = [0] * len(counts)
+    for _ in range(period):
+        for i in range(len(counts)):
+            current[i] += counts[i]
+        best = max(range(len(counts)), key=lambda i: (current[i], -i)) # lower index wins ties
+        current[best] -= period
+        pattern.append(best)
+    return pattern, counts
+
+def _mixture_document_batches(split, resume_state_dict, tokenizer_batch_size, tokenizer, corpora, max_tokens):
+    """
+    Infinite iterator over document batches drawn from several corpora by token share.
+
+    `corpora` is a list of {"name", "data_dir", "token_share"}. Each corpus keeps its own
+    (pq_idx, rg_idx, epoch) cursor and DDP sharding, and the composite state carries the
+    position in the interleaving pattern plus every cursor, so a resumed run continues
+    both the language mix and each corpus where it stopped.
+    """
+    assert split == "train", "mix corpora for training only; validate on one corpus at a time"
+    names = [corpus["name"] for corpus in corpora]
+    assert len(set(names)) == len(names), f"duplicate corpus names: {names}"
+    assert all(corpus["token_share"] > 0 for corpus in corpora), "every corpus needs a positive token share"
+
+    tokens_per_doc = [
+        _corpus_tokens_per_doc(tokenizer, corpus["data_dir"], split, max_tokens)
+        for corpus in corpora
+    ]
+    pattern, counts = _mixture_batch_pattern([corpus["token_share"] for corpus in corpora], tokens_per_doc)
+    ddp_rank = get_dist_info()[1]
+    if ddp_rank == 0:
+        for corpus, tpd, count in zip(corpora, tokens_per_doc, counts):
+            print0(f"mixture: {corpus['name']} token_share={corpus['token_share']:.3f} "
+                   f"tokens/doc={tpd:.0f} -> {count}/{len(pattern)} batches ({corpus['data_dir']})")
+
+    resume_sources, position = {}, 0
+    if resume_state_dict is not None:
+        if "mixture_position" not in resume_state_dict:
+            raise ValueError(
+                "checkpoint has a single-corpus dataloader state but this run uses --data-mixture; "
+                "resume a mixture run, or start a new model tag"
+            )
+        position = resume_state_dict["mixture_position"]
+        resume_sources = resume_state_dict["mixture_sources"]
+
+    generators = [
+        _document_batches(split, resume_sources.get(corpus["name"]), tokenizer_batch_size,
+                          data_dir=corpus["data_dir"])
+        for corpus in corpora
+    ]
+    latest = {name: resume_sources.get(name) for name in names}
+
+    while True:
+        idx = pattern[position % len(pattern)]
+        position += 1
+        batch, source_state = next(generators[idx])
+        latest[names[idx]] = source_state
+        yield batch, {"mixture_position": position, "mixture_sources": dict(latest)}
+
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000
+    buffer_size=1000, data_dir=None, mixture=None
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping.
@@ -92,18 +200,29 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     - Every row starts with BOS
     - 100% utilization (no padding, every token is trained on)
     - Approximately 35% of all tokens are discarded due to cropping
+
+    Data source: `data_dir` points at one corpus (default: the English ClimbMix corpus)
+    and is also what validation uses; `mixture` interleaves several corpora for training
+    by token share (see `_mixture_document_batches`).
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
+    assert not (data_dir and mixture), "pass either data_dir or mixture, not both"
 
     row_capacity = T + 1
-    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
+    if mixture is not None:
+        batches = _mixture_document_batches(split, resume_state_dict, tokenizer_batch_size,
+                                            tokenizer, mixture, max_tokens=T)
+    else:
+        # data_dir defaults to the English ClimbMix corpus; pass a directory to score
+        # bits per byte on a different corpus with the exact same packing
+        batches = _document_batches(split, resume_state_dict, tokenizer_batch_size, data_dir=data_dir)
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
-    pq_idx, rg_idx, epoch = 0, 0, 1
+    state_dict = None
 
     def refill_buffer():
-        nonlocal pq_idx, rg_idx, epoch
-        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+        nonlocal state_dict
+        doc_batch, state_dict = next(batches)
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
             doc_buffer.append(tokens)
@@ -153,8 +272,6 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
-
-        state_dict = {"pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch}
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)

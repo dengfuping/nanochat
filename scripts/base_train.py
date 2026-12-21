@@ -29,6 +29,7 @@ import torch.distributed as dist
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.optim import MOMENTUM_DTYPE
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
+from nanochat.dataset import check_val_dir_disjoint
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint
@@ -37,6 +38,23 @@ from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
 from scripts.base_eval import evaluate_core
 print_banner()
+
+def parse_data_mixture(specs):
+    """Parse repeated --data-mixture NAME=DIR,SHARE flags into dataloader corpora."""
+    if not specs:
+        return None
+    corpora = []
+    for spec in specs:
+        name, rest = spec.split("=", 1)
+        data_dir, share = rest.rsplit(",", 1)
+        corpora.append({
+            "name": name,
+            "data_dir": os.path.expanduser(data_dir),
+            "token_share": float(share),
+        })
+    total_share = sum(corpus["token_share"] for corpus in corpora)
+    assert abs(total_share - 1.0) < 1e-6, f"--data-mixture shares must sum to 1, got {total_share}"
+    return corpora
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -74,6 +92,11 @@ parser.add_argument("--warmup-steps", type=int, default=40, help="number of step
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+# Data mixture: repeatable so the weights live next to the corpora they refer to
+parser.add_argument("--data-mixture", type=str, action="append", default=None, metavar="NAME=DIR,SHARE",
+                    help="train on several corpora by token share, e.g. --data-mixture en=/path/en,0.7 --data-mixture zh=/path/zh,0.3 (shares must sum to 1)")
+parser.add_argument("--extra-val-dir", type=str, default=None,
+                    help="also report val bpb on this corpus directory at each eval (e.g. the Chinese val shard)")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=80*524288, help="number of tokens to evaluate val loss on")
@@ -84,6 +107,10 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 args = parser.parse_args()
+data_mixture = parse_data_mixture(args.data_mixture)
+if args.extra_val_dir and data_mixture:
+    # the extra val corpus (e.g. Chinese) must not be a shard the train mixture reads
+    check_val_dir_disjoint(args.extra_val_dir, [corpus["data_dir"] for corpus in data_mixture])
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -363,9 +390,22 @@ if scaler is not None:
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", device=device, resume_state_dict=dataloader_resume_state_dict, mixture=data_mixture)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device)
+build_extra_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", device=device, data_dir=args.extra_val_dir)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+
+def format_dataloader_cursor(state):
+    """Compact one-line cursor for logging, for a single corpus or a mixture of corpora."""
+    if "mixture_position" not in state: # single corpus
+        return f"{state['epoch']} pq: {state['pq_idx']} rg: {state['rg_idx']}"
+    cursors = []
+    for name, source in state["mixture_sources"].items():
+        if source is None: # corpus not drawn yet at this point in the interleaving pattern
+            cursors.append(f"{name}: -")
+        else:
+            cursors.append(f"{name}: e{source['epoch']} pq:{source['pq_idx']} rg:{source['rg_idx']}")
+    return f"pos {state['mixture_position']} | " + " | ".join(cursors)
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -462,12 +502,22 @@ while True:
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
-        wandb_run.log({
+        # a second corpus (e.g. the Chinese val shard) says whether the new language is
+        # actually being learned, which the English val bpb cannot show
+        extra_val_bpb = None
+        if args.extra_val_dir:
+            with disable_fp8(model):
+                extra_val_bpb = evaluate_bpb(model, build_extra_val_loader(), eval_steps, token_bytes)
+            print0(f"Step {step:05d} | Validation bpb (extra): {extra_val_bpb:.6f}")
+        log = {
             "step": step,
             "total_training_flops": flops_so_far,
             "total_training_time": total_training_time,
             "val/bpb": val_bpb,
-        })
+        }
+        if extra_val_bpb is not None:
+            log["val/bpb_extra"] = extra_val_bpb
+        wandb_run.log(log)
         model.train()
 
     # once in a while: estimate the CORE metric (all ranks participate)
@@ -598,7 +648,7 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = f"{dataloader_state_dict['epoch']} pq: {dataloader_state_dict['pq_idx']} rg: {dataloader_state_dict['rg_idx']}"
+    epoch = format_dataloader_cursor(dataloader_state_dict)
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {

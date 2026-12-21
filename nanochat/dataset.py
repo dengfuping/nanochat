@@ -8,6 +8,7 @@ For details of how the dataset was prepared, see `repackage_data_reference.py`.
 """
 
 import os
+import json
 import argparse
 import time
 import requests
@@ -67,14 +68,78 @@ def list_parquet_files(data_dir=None, warn_on_legacy=False):
     parquet_paths = [os.path.join(data_dir, f) for f in parquet_files]
     return parquet_paths
 
-def parquets_iter_batched(split, start=0, step=1):
+def write_source_manifest(data_dir, source_shards, repo_id=None, subset=None):
+    """Record the source shard indices and origin of a directory built by scripts.zh_data."""
+    payload = {
+        "repo_id": repo_id,
+        "subset": subset,
+        "source_shards": sorted(int(index) for index in source_shards),
+    }
+    manifest_path = os.path.join(data_dir, "sources.json")
+    temp_path = manifest_path + ".tmp"
+    with open(temp_path, "w") as f:
+        json.dump(payload, f, indent=2)
+    os.rename(temp_path, manifest_path)
+
+def read_source_manifest(data_dir):
+    manifest_path = os.path.join(data_dir, "sources.json")
+    if not os.path.exists(manifest_path):
+        return None
+    with open(manifest_path) as f:
+        return json.load(f)
+
+def val_train_overlap(source_shards, repo_id, subset, train_dir):
+    """
+    Source shards shared by a validation shard and the shards `train_dir` trains on.
+
+    Only directories carrying matching sources.json provenance are compared; the
+    loader trains on every parquet file except the last one, so that last file is
+    reserved and never counted as trained.
+    """
+    manifest = read_source_manifest(train_dir)
+    if manifest is None:
+        return set()
+    if (manifest.get("repo_id"), manifest.get("subset")) != (repo_id, subset):
+        return set()
+    parquet_paths = list_parquet_files(train_dir)
+    trained_paths = parquet_paths[:-1] if len(parquet_paths) > 1 else []
+    trained_shards = set()
+    for path in trained_paths:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if stem.startswith("shard_") and stem[len("shard_"):].isdigit():
+            trained_shards.add(int(stem[len("shard_"):]))
+    return set(source_shards) & trained_shards
+
+def check_val_dir_disjoint(val_dir, train_dirs):
+    """Raise if the validation directory contains source shards that training reads."""
+    manifest = read_source_manifest(val_dir)
+    if manifest is None:
+        return
+    for train_dir in train_dirs:
+        if not train_dir or not os.path.isdir(train_dir):
+            continue
+        overlap = val_train_overlap(
+            manifest.get("source_shards", []),
+            manifest.get("repo_id"),
+            manifest.get("subset"),
+            train_dir,
+        )
+        if overlap:
+            raise ValueError(
+                f"validation dir {val_dir} shares source shards {sorted(overlap)} with training dir {train_dir}; "
+                "build the val shard from a held-out source shard, e.g. `python -m scripts.zh_data --split val` "
+                "(defaults to source shard 1000, outside the default 0..999 train download)"
+            )
+
+def parquets_iter_batched(split, start=0, step=1, data_dir=None):
     """
     Iterate through the dataset, in batches of underlying row_groups for efficiency.
     - split can be "train" or "val". the last parquet file will be val.
     - start/step are useful for skipping rows in DDP. e.g. start=rank, step=world_size
+    - data_dir defaults to the English ClimbMix corpus
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
-    parquet_paths = list_parquet_files()
+    parquet_paths = list_parquet_files(data_dir)
     parquet_paths = parquet_paths[:-1] if split == "train" else parquet_paths[-1:]
     for filepath in parquet_paths:
         pf = pq.ParquetFile(filepath)

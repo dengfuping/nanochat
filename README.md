@@ -110,6 +110,73 @@ characters, because the mixture has no Chinese.
 This SFT stage is a pipeline check rather than part of the released artifact; its full training and
 evaluation logs are kept in the local round-3 write-up, which is not tracked in this repository.
 
+### Bilingual (English + Chinese) pretraining
+
+A second base model, `d24a64r12zh48k`, keeps the depth 24 / aspect 64 / ratio 12 recipe and
+swaps in a 49,152-token English+Chinese tokenizer (`scripts/tok_train.py --extra-dir` with
+35% of training characters from Chinese) plus a 70/30 token mixture of ClimbMix and
+Fineweb-Edu-Chinese-V2.1 `4_5`:
+
+| | Value |
+| --- | --- |
+| Tokenizer | 49,152 tokens, ClimbMix + 35% Chinese characters (`tokenizer_zh48k`); Chinese 2.461 -> 0.519 tokens/char, English 0.213 -> 0.221 |
+| Model | `--depth 24 --aspect-ratio 64`: 1,736,443,658 params (754.98M scaling), seq 2048, vocab 49152 |
+| Data | ClimbMix 70% + Fineweb-Edu-Chinese-V2.1 `4_5` 30% by token share; 1,000 train shards (the loader trains on the first 999 and keeps `shard_00999` reserved) |
+| Steps / tokens | 8,640 steps / 9,059,696,640 tokens (1,048,576/step) |
+| Hardware | 1x L20 (only one card was free; a 2x layout has the same tokens per step), `--device-batch-size 8 --muon-momentum-offload`, 104.12 h of training, 32,071 MiB peak |
+| Validation bpb | English 0.7232 on 2M tokens (training log), 0.7360 on 20M tokens; Chinese 0.7477 on the held-out val shard (source shard 1000, 1,048,576 tokens) |
+| CORE | 0.2433 over 22 tasks, vs 0.2586 for the 32k English-only baseline |
+| Chinese eval | C-Eval 26.82% (1,346 questions, log-likelihood), CMMLU 25.16% (11,582), replacement-char rate 0.0 (0/20 samples) |
+
+The 49k tokenizer and Chinese data bring Chinese bpb down from 2.1931 (English base, on the
+same held-out val shard) and remove the raw-byte `\ufffd` output; the cost is 352M extra
+parameters and 30% of the token budget, visible as CORE 0.2586 -> 0.2433 and 20M English
+val bpb 0.7144 -> 0.7360. Chinese knowledge benchmarks stay near the 25% random line
+(C-Eval 22.73% -> 26.82%, CMMLU 25.37% -> 25.16%): the model saw ~2.7B Chinese tokens of
+web corpus and no Chinese instruction data.
+
+Chinese validation must be a held-out source shard. `scripts/zh_data.py --split val`
+defaults to source shard 1000, outside the default `0..999` train download, records the
+provenance in `sources.json`, and `scripts/zh_eval.py` / `--extra-val-dir` raise if a val
+directory shares a trained shard with the training corpus. The first val shard in this run
+was built from source shard 0 and duplicated train shard 00000, which made the training-log
+Chinese extra bpb optimistic (0.7189) and produced an artificial drop at step 6500 when the
+second epoch revisited shard 0; the clean held-out numbers are 0.7477 (current val dir,
+source shard 1000) and 0.7550 (reserved `shard_00999`).
+
+To reproduce:
+
+```bash
+source /data/fuping.dfp/probe/hf_env.sh
+export NANOCHAT_BASE_DIR=/data/fuping.dfp/.cache/nanochat
+export NANOCHAT_TOKENIZER_DIR=$NANOCHAT_BASE_DIR/tokenizer_zh48k
+
+python -m scripts.zh_data --split train --start-shard 0 --num-shards 1000
+python -m scripts.zh_data --split val   # defaults to held-out source shard 1000
+python -m scripts.tok_train --vocab-size 49152 \
+    --extra-dir $NANOCHAT_BASE_DIR/base_data_zh_train --extra-chars-fraction 0.35 \
+    --output-dir $NANOCHAT_BASE_DIR/tokenizer_zh48k
+
+torchrun --standalone --nproc_per_node=2 -m scripts.base_train -- \
+    --depth 24 --aspect-ratio 64 --fp8 \
+    --target-param-data-ratio 12 \
+    --device-batch-size 8 \
+    --data-mixture en=$NANOCHAT_BASE_DIR/base_data_climbmix,0.7 \
+    --data-mixture zh=$NANOCHAT_BASE_DIR/base_data_zh_train,0.3 \
+    --extra-val-dir $NANOCHAT_BASE_DIR/base_data_zh \
+    --eval-every 500 --eval-tokens 2097152 \
+    --core-metric-every 999999 --core-metric-max-per-task -1 \
+    --sample-every -1 --save-every 2000 \
+    --model-tag d24a64r12zh48k
+
+python -m scripts.zh_eval --source base --model-tag d24a64r12zh48k \
+    --eval bpb,ceval,cmmu,sample
+```
+
+Any SFT, RL or evaluation of this model must keep `NANOCHAT_TOKENIZER_DIR` pointing at
+`tokenizer_zh48k`; the default `$NANOCHAT_BASE_DIR/tokenizer` is still the English 32k
+tokenizer used by the previously released checkpoints.
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -143,6 +210,22 @@ GiB), so the binding constraint is inductor's backward workspace, not the optimi
 `nanochat/dataset.py` honours `NANOCHAT_DATA_BASE_URL` for the shard base URL, which is needed to
 download ClimbMix through a proxy.
 
+### Bilingual data mixture, tokenizer and Chinese evaluation
+
+| File | Change |
+| --- | --- |
+| `nanochat/dataloader.py` | Adds a multi-corpus token-share mixture: `_corpus_tokens_per_doc` estimates tokens per document (clamped to the tokens packed from one document), `_mixture_batch_pattern` converts token shares into an interleaved batch pattern with smooth weighted round-robin, and `_mixture_document_batches` keeps a resumable `(pq_idx, rg_idx, epoch)` cursor per corpus inside a composite state. `data_dir` selects a non-default corpus for validation bpb. |
+| `nanochat/dataset.py` | `parquets_iter_batched` accepts `data_dir`; `sources.json` provenance plus `check_val_dir_disjoint` / `val_train_overlap` reject a val directory that shares a source shard with the shards training reads. |
+| `nanochat/tokenizer.py` | `NANOCHAT_TOKENIZER_DIR` selects the tokenizer directory (`get_tokenizer_dir`), so a retrained vocabulary lives next to the old one and existing checkpoints keep the tokenizer they were trained with. |
+| `scripts/tok_train.py` | `--extra-dir` / `--extra-chars-fraction` mix a second corpus into tokenizer training by characters; `--output-dir` writes the tokenizer elsewhere; prints en/zh compression after saving. |
+| `scripts/base_train.py` | Repeatable `--data-mixture NAME=DIR,SHARE` selects the training mixture (shares must sum to 1); `--extra-val-dir` logs an extra val bpb at each eval; logs a compact per-corpus cursor for mixture runs; validates that the extra val dir is held out. |
+| `scripts/zh_data.py` | Builds the Fineweb-Edu-Chinese-V2.1 `4_5` shards: `--split train` downloads source shards (the last file is reserved and skipped by the loader); `--split val` merges held-out source shard(s), defaulting to source shard 1000, into one packed val file with 32 row groups. Writes `sources.json`. |
+| `scripts/zh_eval.py` | Chinese evaluation for base/SFT/RL checkpoints: `bpb`, `ceval`, `cmmu`, `cmath`, `sample` (replacement-char rate). Never uses the chat template, so the numbers stay comparable across stages. |
+| `tasks/ceval.py`, `tasks/cmmu.py`, `tasks/cmath.py` | C-Eval/CMMLU multiple choice (0-shot letter loss, same protocol as CORE) and CMATH generative task. |
+| `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
+| `tasks/common.py` | `download_task_file` for repos without a parquet export; `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
+| `tests/test_dataloader_mixture.py`, `tests/test_zh_data.py`, `tests/test_tasks.py` | Token-share pattern / interleaving / resume tests, val provenance guard tests, Chinese renderer and CMATH answer parsing tests. |
+
 ### Hugging Face export and local serving
 
 | File | What it does |
@@ -162,8 +245,11 @@ download ClimbMix through a proxy.
 | --- | --- | --- |
 | `--activation-checkpointing` | off | Recompute each block in backward: ~35% more compute for much lower activation memory. |
 | `--muon-momentum-offload` | off | Keep Muon's momentum in pinned host memory instead of VRAM. |
+| `--data-mixture` | none | Repeatable `NAME=DIR,SHARE` training mixture by token share (e.g. `en=...,0.7 zh=...,0.3`). |
+| `--extra-val-dir` | none | Also report validation bpb on this corpus directory at each base-train eval. |
 | `NANOCHAT_MOMENTUM_DTYPE` | `bfloat16` on bf16 hardware | Momentum storage dtype; set `float32` to compare against upstream behaviour. |
 | `NANOCHAT_DATA_BASE_URL` | upstream ClimbMix URL | Override the dataset shard base URL. |
+| `NANOCHAT_TOKENIZER_DIR` | `$NANOCHAT_BASE_DIR/tokenizer` | Tokenizer directory holding `tokenizer.pkl` and `token_bytes.pt`. |
 | `NANOCHAT_RECOMPILE_LIMIT` | `8192` | `torch._dynamo` per-function recompile limit. |
 
 ---
@@ -349,10 +435,15 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── serve_base.py               # Inference: minimal local HTTP server
 │   ├── slice_train_log.py          # Publish: split a training log for archiving
 │   ├── tok_eval.py                 # Tokenizer: evaluate compression rate
-│   ├── tok_train.py                # Tokenizer: train it
-│   └── verify_hf_export.py         # Publish: logits match the training checkpoint
+│   ├── tok_train.py                # Tokenizer: train it (optional bilingual extra corpus)
+│   ├── verify_hf_export.py         # Publish: logits match the training checkpoint
+│   ├── zh_data.py                  # Chinese corpus: download train/val shards
+│   └── zh_eval.py                  # Chinese eval: bpb, C-Eval, CMMLU, CMATH, samples
 ├── tasks
 │   ├── arc.py                      # Multiple choice science questions
+│   ├── ceval.py                    # Chinese C-Eval multiple choice
+│   ├── cmath.py                    # Chinese elementary math word problems
+│   ├── cmmu.py                     # Chinese CMMLU multiple choice
 │   ├── common.py                   # TaskMixture | TaskSequence
 │   ├── gsm8k.py                    # 8K Grade School Math questions
 │   ├── humaneval.py                # Misnomer; Simple Python coding task
@@ -360,11 +451,13 @@ I've published a number of guides that might contain helpful information, most r
 │   └── smoltalk.py                 # Conglomerate dataset of SmolTalk from HF
 ├── tests
 │   ├── test_attention_fallback.py  # FA3/SDPA attention fallback
+│   ├── test_dataloader_mixture.py  # Multi-corpus token-share mixture + resume
 │   ├── test_engine.py              # Inference engine, KV cache
 │   ├── test_execution.py           # Sandboxed code execution
 │   ├── test_optim.py               # MuonAdamW optimizer (needs GPU)
 │   ├── test_tasks.py               # Task slicing, mixtures, HubDataset
-│   └── test_tokenizer.py           # BPE round-trips, chat rendering
+│   ├── test_tokenizer.py           # BPE round-trips, chat rendering
+│   └── test_zh_data.py             # Held-out Chinese val provenance guard
 └── uv.lock
 ```
 

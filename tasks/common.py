@@ -7,6 +7,7 @@ Example tasks: MMLU, ARC-Easy, ARC-Challenge, GSM8K, HumanEval, SmolTalk.
 
 import os
 import json
+import shutil
 import random
 import urllib.request
 
@@ -80,6 +81,31 @@ def load_hub_dataset(repo_id, subset="default", split="train"):
     tables = [pq.read_table(path) for path in shard_paths]
     table = pa.concat_tables(tables)
     return HubDataset(table)
+
+
+def download_task_file(repo_id, filename, subset="raw"):
+    """
+    Download a single raw file from a HuggingFace dataset repo into the local task cache
+    and return its path. Same layout and locking as load_hub_dataset, useful for the
+    repos that have no auto-generated parquet export (zips, jsonl, ...).
+    """
+    base_dir = get_base_dir()
+    slug = repo_id.replace("/", "--")
+    target_dir = os.path.join(base_dir, "task_data", slug, subset)
+    filepath = os.path.join(target_dir, filename)
+    if os.path.exists(filepath):
+        return filepath
+    os.makedirs(target_dir, exist_ok=True)
+    with FileLock(filepath + ".lock"):
+        # only one rank downloads, the others block on the lock and then see the file
+        if not os.path.exists(filepath):
+            url = f"https://huggingface.co/datasets/{repo_id}/resolve/main/{filename}"
+            print(f"Downloading {url} ...")
+            temp_path = filepath + ".tmp"
+            with urllib.request.urlopen(url) as response, open(temp_path, "wb") as f:
+                shutil.copyfileobj(response, f)
+            os.rename(temp_path, filepath)
+    return filepath
 
 
 class Task:
@@ -203,6 +229,18 @@ def render_mc(question, letters, choices):
     query = f"Multiple Choice question: {question}\n"
     query += "".join([f"- {choice}={letter}\n" for letter, choice in zip(letters, choices)])
     query += "\nRespond only with the letter of the correct answer."
+    return query
+
+
+def render_mc_zh(question, letters, choices):
+    """
+    The Chinese counterpart of render_mc, keeping the exact same layout:
+    the letter comes right after the choice and the assistant answers with the
+    bare letter, so no whitespace may separate the two.
+    """
+    query = f"单项选择题：{question}\n"
+    query += "".join([f"- {choice}={letter}\n" for letter, choice in zip(letters, choices)])
+    query += "\n只回答正确选项的字母。"
     return query
 
 

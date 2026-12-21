@@ -6,6 +6,8 @@ import os
 import copy
 from functools import lru_cache
 
+from nanochat.common import get_base_dir
+
 SPECIAL_TOKENS = [
     # every document begins with the Beginning of Sequence (BOS) token that delimits documents
     "<|bos|>",
@@ -261,17 +263,27 @@ class RustBPETokenizer:
 # -----------------------------------------------------------------------------
 # nanochat-specific convenience functions
 
+def get_tokenizer_dir():
+    """
+    Directory holding tokenizer.pkl and token_bytes.pt.
+    NANOCHAT_TOKENIZER_DIR overrides the $NANOCHAT_BASE_DIR/tokenizer default, so a
+    retrained vocabulary can live next to the old one instead of replacing it: the
+    checkpoints already on disk (and their exported HF weights) keep the tokenizer
+    they were trained with, and a new run only has to point this env var at the new
+    directory. checkpoint_manager asserts vocab_size against the model config, so
+    pointing a checkpoint at the wrong tokenizer fails loudly instead of silently.
+    """
+    override = os.environ.get("NANOCHAT_TOKENIZER_DIR")
+    if override:
+        return override
+    return os.path.join(get_base_dir(), "tokenizer")
+
 def get_tokenizer():
-    from nanochat.common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
-    return RustBPETokenizer.from_directory(tokenizer_dir)
+    return RustBPETokenizer.from_directory(get_tokenizer_dir())
 
 def get_token_bytes(device="cpu"):
     import torch
-    from nanochat.common import get_base_dir
-    base_dir = get_base_dir()
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
+    tokenizer_dir = get_tokenizer_dir()
     token_bytes_path = os.path.join(tokenizer_dir, "token_bytes.pt")
     assert os.path.exists(token_bytes_path), f"Token bytes not found at {token_bytes_path}? It gets written by tok_train.py"
     with open(token_bytes_path, "rb") as f:

@@ -7,7 +7,8 @@ python -m pytest tests/test_tasks.py -v
 
 import numpy as np
 import pyarrow as pa
-from tasks.common import Task, TaskMixture, HubDataset, render_mc
+from tasks.common import Task, TaskMixture, HubDataset, render_mc, render_mc_zh
+from tasks.cmath import extract_answer, normalize_answer
 
 
 class ToyTask(Task):
@@ -86,3 +87,27 @@ def test_render_mc_letter_binding():
     # the letter must directly follow '=' with no whitespace, so that the
     # prompt token for "A" matches the assistant's bare "A" response token
     assert "=A\n" in query and "=B\n" in query
+
+
+def test_render_mc_zh_letter_binding():
+    # same binding rule as the English renderer, with a Chinese instruction line
+    query = render_mc_zh("1+1 等于几？", ("A", "B"), ("1", "2"))
+    assert query.startswith("单项选择题：1+1 等于几？\n")
+    assert "=A\n" in query and "=B\n" in query
+    assert query.endswith("只回答正确选项的字母。")
+
+
+def test_cmath_answer_extraction():
+    # the answer is whatever follows the #### marker
+    assert extract_answer("先算 3*7\n#### 21") == 21
+    assert extract_answer("#### 1,234") == 1234
+    assert extract_answer("#### 2.50") == 2.5
+    # no marker means no answer, rather than a guess from stray digits
+    assert extract_answer("21") is None
+
+
+def test_cmath_answer_normalization():
+    # integers and their float spellings must compare equal
+    assert normalize_answer("18") == normalize_answer("18.0")
+    assert normalize_answer(" 7 ") == 7
+    assert normalize_answer("12,000") == 12000
