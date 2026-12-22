@@ -106,15 +106,24 @@ def test_cmath_answer_extraction():
     # chat models read 「#### 答案」 as a literal label before the number
     assert extract_answer("#### 答案：45") == 45
     assert extract_answer("#### 答案\n18") == 18
+    # Markdown/LaTeX wrappers and fractions are common final-answer formats
+    assert extract_answer("**#### 答案**\n\\boxed{39}") == 39
+    assert extract_answer("#### 答案：**450年**") == 450
+    assert extract_answer("#### 答案：$ \\frac{2}{5} $ 米。") == normalize_answer("4/10")
+    assert extract_answer("#### 答案：$\\boxed{\\frac{3}{10}}$ 千米") == normalize_answer("3/10")
+    # an explicit marker with no trailing value falls back to the final number before it
+    assert extract_answer("所以，每份有3个圆卡片。\n\n#### 答案####") == 3
     # no marker means no answer, rather than a guess from stray digits
     assert extract_answer("21") is None
 
 
 def test_cmath_answer_normalization():
-    # integers and their float spellings must compare equal
+    # integers, equivalent decimals and fractions must compare equal
     assert normalize_answer("18") == normalize_answer("18.0")
     assert normalize_answer(" 7 ") == 7
     assert normalize_answer("12,000") == 12000
+    assert normalize_answer("4/10") == normalize_answer("2/5")
+    assert normalize_answer("0.4") == normalize_answer("2/5")
 
 
 def test_zh_sft_instruction_input_joining():
