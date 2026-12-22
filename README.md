@@ -415,9 +415,14 @@ Chat evaluation (`scripts.chat_eval -i sft`, greedy):
 The soup is the best balance so far: it sets a new CMATH high of 22.22% while keeping
 CMMLU at 31.20%, GSM8K at 12.59% and ChatCORE at 0.2044 (beating every trained stage;
 stage-1 still has ChatCORE 0.2093 but much weaker Chinese C-Eval/CMMLU/CMATH), at zero
-extra training cost. HumanEval is 6.10%, still short of the >=10% goal; next options are
-an alpha sweep / soup including the stage-1 checkpoint, or a low-LR rebalance with
-restored SmolTalk/MMLU, followed by HF export/serving.
+extra training cost. HumanEval is 6.10%, still short of the >=10% goal. The 0.25/0.75
+and 0.75/0.25 alpha sweep below confirms 0.5/0.5 is the best balance; remaining options
+are a soup including the stage-1 checkpoint, a low-LR rebalance with restored
+SmolTalk/MMLU, or HF export/serving with `soup05`.
+
+Note: the CMATH scores in this stage table were measured before the CMATH
+answer-extraction hardening (commit `651a417`). The alpha-sweep section below uses
+the hardened parser for all three soups and re-measures `soup05` CMATH at 22.68%.
 
 To reproduce:
 
@@ -428,6 +433,52 @@ python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup05 \
 python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup05 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
 python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup05 \
     -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+```
+
+### Soup alpha sweep (`d24a64r12zh48k-soup-m25` / `-m75`)
+
+Following the 50/50 soup, we swept the stage-2 MCQ share around it while keeping the
+two source checkpoints fixed (stage-2 step 42 and stage-3 step 56):
+
+- `d24a64r12zh48k-soup-m25`: stage-2 0.25 + stage-3 0.75;
+- `d24a64r12zh48k-soup-m75`: stage-2 0.75 + stage-3 0.25.
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy, full tasks):
+
+| Task | m25 (MCQ 0.25 / code 0.75) | soup05 (MCQ 0.5 / code 0.5) | m75 (MCQ 0.75 / code 0.25) |
+| --- | --- | --- | --- |
+| C-Eval | 30.24% | 30.01% | **30.31%** |
+| CMMLU | 31.00% | 31.20% | **31.23%** |
+| CMATH | 19.95% | **22.68%** | 21.95% |
+| ARC-Easy | 56.86% | 57.24% | **57.58%** |
+| ARC-Challenge | 45.05% | 44.88% | **45.48%** |
+| MMLU | 35.34% | **35.51%** | 35.21% |
+| GSM8K | 11.68% | **12.59%** | 11.37% |
+| HumanEval | **6.10%** | **6.10%** | 5.49% |
+| ChatCORE | 0.2015 | **0.2044** | 0.2024 |
+
+The sweep confirms that 0.5/0.5 is the best overall balance. All three CMATH values use
+the hardened answer extractor from commit `651a417`; `soup05` CMATH was re-run for this
+comparison (249/1098 = 22.68%, up from 22.22% under the old parser). Moving toward stage 3
+(`m25`) keeps HumanEval at 6.10% but gives back 2.27 CMATH points and 0.0029 ChatCORE;
+moving toward stage 2 (`m75`) only edges C-Eval/CMMLU/ARC-Easy/ARC-Challenge while
+HumanEval drops to 5.49%, CMATH falls to 21.95% and ChatCORE is 0.2024. Interpolation
+alone does not push HumanEval toward the >=10% goal; remaining options are a soup
+including stage-1, a low-LR rebalance with restored SmolTalk/MMLU, or HF export and
+local chat serving with `soup05`.
+
+To reproduce:
+
+```bash
+python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup-m25 \
+    --source d24a64r12zh48k-mcq:42:0.25 --source d24a64r12zh48k-code:56:0.75
+python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup-m75 \
+    --source d24a64r12zh48k-mcq:42:0.75 --source d24a64r12zh48k-code:56:0.25
+
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-m25 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-m25 \
+    -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+# replace -g with d24a64r12zh48k-soup-m75 for the other endpoint
 ```
 
 ## Changes in this fork
