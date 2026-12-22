@@ -391,6 +391,45 @@ are weight interpolation between stage-2 and stage-3 checkpoints, a gentler Chin
 refresh with restored SmolTalk/MMLU and lower LR, or moving to the longer pretraining
 token-budget work.
 
+### Model soup (`d24a64r12zh48k-soup05`)
+
+Following up on the failed stage-4 rebalance, `scripts/soup_checkpoints.py` linearly
+interpolates the two complementary checkpoints (stage-2 Chinese MCQ step 42 at 0.5 and
+stage-3 code step 56 at 0.5, cast back to each tensor's original dtype) into
+`chatsft_checkpoints/d24a64r12zh48k-soup05` (step 1, no optimizer state needed for eval).
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy):
+
+| Task | Stage-2 MCQ | Stage-3 code | Stage-4 rebalance | Stage-5 soup |
+| --- | --- | --- | --- | --- |
+| C-Eval | 30.09% | 30.91% | 30.83% | 30.01% |
+| CMMLU | 31.32% | 30.82% | 30.72% | 31.20% |
+| CMATH | 21.22% | 18.31% | 19.49% | **22.22%** |
+| ARC-Easy | 56.99% | 56.19% | 55.22% | **57.24%** |
+| ARC-Challenge | 45.39% | 45.22% | 45.14% | 44.88% |
+| MMLU | 34.92% | 35.38% | 34.38% | **35.51%** |
+| GSM8K | 12.21% | 11.14% | 10.46% | **12.59%** |
+| HumanEval | 0.61% | 7.32% | 5.49% | 6.10% |
+| ChatCORE | 0.1918 | 0.2017 | 0.1912 | **0.2044** |
+
+The soup is the best balance so far: it sets a new CMATH high of 22.22% while keeping
+CMMLU at 31.20%, GSM8K at 12.59% and ChatCORE at 0.2044 (beating every trained stage;
+stage-1 still has ChatCORE 0.2093 but much weaker Chinese C-Eval/CMMLU/CMATH), at zero
+extra training cost. HumanEval is 6.10%, still short of the >=10% goal; next options are
+an alpha sweep / soup including the stage-1 checkpoint, or a low-LR rebalance with
+restored SmolTalk/MMLU, followed by HF export/serving.
+
+To reproduce:
+
+```bash
+python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup05 \
+    --source d24a64r12zh48k-mcq:42:0.5 --source d24a64r12zh48k-code:56:0.5
+
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup05 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup05 \
+    -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -439,6 +478,7 @@ download ClimbMix through a proxy.
 | `tasks/zh_sft.py` | Chinese SFT datasets: COIG-CQIA (jsonl), AlpacaGPT4Zh, Belle, SchoolMath, Firefly and GSM8K_zh (Chinese GSM8K train split with `####` answers), all filtered/shuffled deterministically into SmolTalk-style conversations. |
 | `tasks/zh_mcq.py` | Decontaminated Chinese multiple-choice task: parses single-answer A-D rows from COIG-CQIA exam, RainPPR/gaokao-dataset (164 JSONL files), Chinese-Logic-Multiple-Choice and a TCM sample, renders them with `render_mc_zh`, and drops rows sharing a 13-char shingle with C-Eval val or CMMLU test question+choices. |
 | `scripts/chat_sft.py` | Adds `--zh-sft`, `--zh-mcq`, `--zh-mcq-repeats`, `--en-code`, `--en-code-repeats`, `--init-source`, `--init-model-tag`, `--activation-checkpointing`, `--muon-momentum-offload` and per-task row caps (`--mmlu-rows`, `--gsm8k-rows`, `--coig-rows`, `--alpaca-rows`, `--school-math-rows`, `--gsm8k-zh-rows`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows`, `--en-code-alpaca-rows`, `--en-code-python-rows`) for the bilingual stages and stage-3 code recovery; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
+| `scripts/soup_checkpoints.py` | Weighted linear interpolation of SFT checkpoints into a new `chatsft_checkpoints/<tag>/model_000001.pt` (dtype-preserving), used for the `d24a64r12zh48k-soup05` model soup. |
 | `tasks/code_sft.py` | English code SFT tasks (CodeAlpaca-20k, PythonCode18k) rendered as SmolTalk-style conversations; prompts sharing an 8-word shingle with any HumanEval test prompt are dropped. |
 | `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
 | `tasks/common.py` | `download_task_file` for repos without a parquet export (supports nested paths and URL encoding for the gaokao JSONL tree); `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
@@ -652,6 +692,7 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── publish_hf.sh               # Publish: upload the release folder to the Hub
 │   ├── serve_base.py               # Inference: minimal local HTTP server
 │   ├── slice_train_log.py          # Publish: split a training log for archiving
+│   ├── soup_checkpoints.py         # Model soup: weight-average SFT checkpoints
 │   ├── tok_eval.py                 # Tokenizer: evaluate compression rate
 │   ├── tok_train.py                # Tokenizer: train it (optional bilingual extra corpus)
 │   ├── verify_hf_export.py         # Publish: logits match the training checkpoint
