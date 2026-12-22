@@ -355,6 +355,42 @@ python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code \
     -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
 ```
 
+### Rebalance attempt (`d24a64r12zh48k-bal`)
+
+Stage 4 continues from the stage-3 checkpoint (step 56) with a Chinese-heavy refresh
+intended to bring CMATH back toward >=21% while keeping the HumanEval recovery:
+SchoolMath 30K + ChineseMCQ x15 (70,890 rows) + COIG 5K + Alpaca 5K + Belle 10K +
+Firefly 10K + GSM8K_zh 7.5K, vs lighter English rows (SmolTalk 8K, MMLU 5K, GSM8K 7.5K,
+CodeAlpaca/PythonCode x2). The single-GPU optimizer state from stage 3 warm-starts
+cleanly (`--load-optimizer 1`).
+
+| | Value |
+| --- | --- |
+| Output | `chatsft_checkpoints/d24a64r12zh48k-bal` step 40; 235,096 rows; 1x L20 GPU 6, `--device-batch-size 4 --activation-checkpointing --muon-momentum-offload` |
+| Training | 40 steps, 38.20 min training (wall ~54 min), 13.7k tok/s, MFU 56.6%, peak 29,580 MiB; val bpb 0.3265 -> 0.4107 |
+
+Chat evaluation (all four stages for reference):
+
+| Task | Stage-2 MCQ SFT | Stage-3 code SFT | Stage-4 rebalance |
+| --- | --- | --- | --- |
+| C-Eval | 30.09% | 30.91% | 30.83% |
+| CMMLU | 31.32% | 30.82% | 30.72% |
+| CMATH | **21.22%** | 18.31% | 19.49% |
+| ARC-Easy | 56.99% | 56.19% | 55.22% |
+| ARC-Challenge | 45.39% | 45.22% | 45.14% |
+| MMLU | 34.92% | 35.38% | 34.38% |
+| GSM8K | 12.21% | 11.14% | 10.46% |
+| HumanEval | 0.61% | **7.32%** | 5.49% |
+| ChatCORE | 0.1918 | **0.2017** | 0.1912 |
+
+The rebalance did not hit the target: CMATH recovered +1.18 points over stage 3 but
+HumanEval fell 7.32% -> 5.49% and ChatCORE 0.2017 -> 0.1912, while C-Eval/CMMLU were
+flat and English validation bpb worsened to 0.4107. Stage 2 still has the best Chinese
+math/multiple-choice numbers, stage 3 the best overall ChatCORE/HumanEval. Next options
+are weight interpolation between stage-2 and stage-3 checkpoints, a gentler Chinese-share
+refresh with restored SmolTalk/MMLU and lower LR, or moving to the longer pretraining
+token-budget work.
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
