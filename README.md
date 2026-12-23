@@ -567,6 +567,49 @@ python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code3 \
     -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
 ```
 
+### Soup with stage-7 code3 (`d24a64r12zh48k-soup-c3s50` / `-c3s75`)
+
+Blended stage-7 `code3` with stage-5 `soup05` to try to keep code3's HumanEval gain while
+recovering soup05's CMATH/ChatCORE:
+
+- `d24a64r12zh48k-soup-c3s50`: code3 0.5 + soup05 0.5;
+- `d24a64r12zh48k-soup-c3s75`: code3 0.75 + soup05 0.25.
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy, full tasks):
+
+| Task | soup05 | stage-7 code3 | c3s50 | c3s75 |
+| --- | --- | --- | --- | --- |
+| C-Eval | 30.01% | 30.09% | 30.24% | **30.83%** |
+| CMMLU | **31.20%** | 30.06% | 30.82% | 30.19% |
+| CMATH | **22.68%** | 18.49% | 20.77% | 19.22% |
+| ARC-Easy | **57.24%** | 56.10% | 56.61% | 56.61% |
+| ARC-Challenge | 44.88% | 44.88% | 44.80% | **45.22%** |
+| MMLU | **35.51%** | 34.77% | 35.13% | 35.17% |
+| GSM8K | **12.59%** | 10.99% | 11.30% | 10.77% |
+| HumanEval | 6.10% | 7.93% | **9.15%** | 7.32% |
+| ChatCORE | 0.2044 | 0.1998 | **0.2050** | 0.2015 |
+
+`c3s50` is the new best balanced candidate: HumanEval 9.15% (15/164, a new high and only
+two problems short of 10%), ChatCORE 0.2050 (second best late-stage after code2's 0.2058),
+CMATH 20.77% (close to the >=21% goal), C-Eval 30.24% and CMMLU 30.82%. `c3s75` is worse
+on nearly every task; `soup05` still wins CMATH/CMMLU/GSM8K/MMLU/ARC-Easy. Next options are
+a fine alpha scan around c3s50 (code3 0.4-0.6) or a short low-LR rebalance for the last two
+HumanEval problems; `c3s50` is also a good candidate to serve/export.
+
+To reproduce:
+
+```bash
+python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup-c3s50 \
+    --source d24a64r12zh48k-code3:48:0.5 --source d24a64r12zh48k-soup05:1:0.5
+python -m scripts.soup_checkpoints --tag d24a64r12zh48k-soup-c3s75 \
+    --source d24a64r12zh48k-code3:48:0.75 --source d24a64r12zh48k-soup05:1:0.25
+
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-c3s50 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-c3s50 \
+    -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+# replace -g with d24a64r12zh48k-soup-c3s75 for the other soup
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -615,7 +658,7 @@ download ClimbMix through a proxy.
 | `tasks/zh_sft.py` | Chinese SFT datasets: COIG-CQIA (jsonl), AlpacaGPT4Zh, Belle, SchoolMath, Firefly and GSM8K_zh (Chinese GSM8K train split with `####` answers), all filtered/shuffled deterministically into SmolTalk-style conversations. |
 | `tasks/zh_mcq.py` | Decontaminated Chinese multiple-choice task: parses single-answer A-D rows from COIG-CQIA exam, RainPPR/gaokao-dataset (164 JSONL files), Chinese-Logic-Multiple-Choice and a TCM sample, renders them with `render_mc_zh`, and drops rows sharing a 13-char shingle with C-Eval val or CMMLU test question+choices. |
 | `scripts/chat_sft.py` | Adds `--zh-sft`, `--zh-mcq`, `--zh-mcq-repeats`, `--en-code`, `--en-code-repeats`, `--en-code-feedback`, `--en-code-feedback-rows`, `--en-code-feedback-repeats`, `--init-source`, `--init-model-tag`, `--activation-checkpointing`, `--muon-momentum-offload` and per-task row caps (`--mmlu-rows`, `--gsm8k-rows`, `--coig-rows`, `--alpaca-rows`, `--school-math-rows`, `--gsm8k-zh-rows`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows`, `--en-code-alpaca-rows`, `--en-code-python-rows`) for the bilingual stages and stage-3/stage-7 code recovery; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
-| `scripts/soup_checkpoints.py` | Weighted linear interpolation of SFT checkpoints into a new `chatsft_checkpoints/<tag>/model_000001.pt` (dtype-preserving), used for the `d24a64r12zh48k-soup05` model soup. |
+| `scripts/soup_checkpoints.py` | Weighted linear interpolation of SFT checkpoints into a new `chatsft_checkpoints/<tag>/model_000001.pt` (dtype-preserving), used for the `d24a64r12zh48k-soup05`, `soup-m25/m75`, and `soup-c3s50/c3s75` model soups. |
 | `tasks/code_sft.py` | English code SFT tasks (CodeAlpaca-20k, PythonCode18k, and CodeFeedback-Filtered-Instruction Python) rendered as SmolTalk-style conversations; prompts sharing an 8-word shingle with any HumanEval test prompt are dropped; CodeFeedback rows are additionally filtered to unique ASCII Python pairs under the 2,048-token context (51,008/156,526 kept). |
 | `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
 | `tasks/common.py` | `download_task_file` for repos without a parquet export (supports nested paths and URL encoding for the gaokao JSONL tree); `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
