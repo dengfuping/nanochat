@@ -481,6 +481,46 @@ python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-m25 \
 # replace -g with d24a64r12zh48k-soup-m75 for the other endpoint
 ```
 
+### Low-LR English/code rebalance (stage 6, `d24a64r12zh48k-code2`)
+
+Starting from the stage-5 `soup05` checkpoint, a gentle 40-step SFT pass tried to lift
+HumanEval and English ChatCORE while keeping Chinese ability. Mixture: SmolTalk 40K +
+MMLU 20K + GSM8K x1 + COIG 5K / Alpaca 5K / Belle 10K / SchoolMath 30K / Firefly 10K /
+GSM8K_zh all + ChineseMCQ x5 + English code x6 (387,360 rows). Single L20 GPU 6,
+`--device-batch-size 4`, activation checkpointing + Muon offload, fresh optimizer,
+`--init-lr-frac 0.15`, `--num-iterations 5120` (5120 micro-batches = 40 optimizer steps at
+128 grad accum), 38.11 min training (wall ~53 min), peak 27,915 MiB; val bpb
+0.3179 -> 0.3337 (minimum 0.3179).
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy):
+
+| Task | soup05 | stage-6 code2 |
+| --- | --- | --- |
+| C-Eval | 30.01% | 29.64% |
+| CMMLU | 31.20% | 29.83% |
+| CMATH | 22.68% | 19.40% |
+| ARC-Easy | 57.24% | 56.86% |
+| ARC-Challenge | 44.88% | 45.48% |
+| MMLU | 35.51% | 35.01% |
+| GSM8K | 12.59% | 12.43% |
+| HumanEval | 6.10% | 7.32% |
+| ChatCORE | 0.2044 | 0.2058 |
+
+The rebalance recovered HumanEval to the stage-3 level (7.32%) and lifted ChatCORE to
+0.2058 (best among the late stages, still below stage-1's 0.2093), but it gave back
+Chinese ability: CMATH -3.28 points, CMMLU -1.37 and C-Eval -0.37. Repeating the same
+38K code rows did not push HumanEval past 7.32%; reaching >=10% needs more diverse code
+data or a stronger English/code base, while `soup05` remains the best Chinese balance.
+
+To reproduce:
+
+```bash
+/data/fuping.dfp/probe/run_sft_zh48k_code2.sh
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code2 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code2 \
+    -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
