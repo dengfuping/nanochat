@@ -521,6 +521,52 @@ python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code2 \
     -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
 ```
 
+### Diverse code SFT with CodeFeedback (stage 7, `d24a64r12zh48k-code3`)
+
+To get past the stage-6 plateau, added `CodeFeedbackPython`
+(`m-a-p/CodeFeedback-Filtered-Instruction`): filtered to 51,008/156,526 unique ASCII
+Python instruction/answer pairs (dropped 51,678 non-python, 34,577 too long for the
+2,048 context, 8,138 non-ASCII, 8,049 duplicates, 3,075 HumanEval 8-word overlaps, 1
+empty; max kept row 1,899 tokens). New `--en-code-feedback` / `--en-code-feedback-rows`
+/ `--en-code-feedback-repeats` flags wire it into `chat_sft.py`.
+
+Stage 7 starts from stage-6 `code2` step 40 and continues with 387,860 rows: SmolTalk
+40K + MMLU 20K + GSM8K x1 + Chinese mix (COIG 5K / Alpaca 5K / Belle 10K / SchoolMath
+30K / Firefly 10K / GSM8K_zh all + ChineseMCQ x5) + CodeAlpaca/PythonCode x2 +
+CodeFeedback Python x3. Single L20 GPU 6, device batch 4, activation checkpointing +
+Muon offload, fresh optimizer, `--init-lr-frac 0.15`, `--num-iterations 6144` (6144
+micro-batches = 48 optimizer steps at 128 grad accum), 48.32 min training, peak 27,915
+MiB; val bpb 0.3337 -> 0.3391.
+
+Chat evaluation (`scripts.chat_eval -i sft`, greedy):
+
+| Task | stage-6 code2 | stage-7 code3 |
+| --- | --- | --- |
+| C-Eval | 29.64% | **30.09%** |
+| CMMLU | 29.83% | **30.06%** |
+| CMATH | 19.40% | 18.49% |
+| ARC-Easy | 56.86% | 56.10% |
+| ARC-Challenge | 45.48% | 44.88% |
+| MMLU | 35.01% | 34.77% |
+| GSM8K | 12.43% | 10.99% |
+| HumanEval | 7.32% | **7.93%** |
+| ChatCORE | **0.2058** | 0.1998 |
+
+The new data lifted HumanEval to 7.93% (13/164, a new high; 10% needs 17/164) and nudged
+C-Eval/CMMLU up, but English ChatCORE fell to 0.1998 and CMATH stayed weak at 18.49%.
+So diverse code data helps HumanEval but pooling same code data is not enough for >=10%;
+next is more/different code sources or English-heavy base pretraining, and `soup05`
+remains the best Chinese balance while `code2` remains the best late-stage ChatCORE.
+
+To reproduce:
+
+```bash
+/data/fuping.dfp/probe/run_sft_zh48k_code3.sh
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code3 -a "C-Eval|CMMLU|CMATH" -b 4 -m 512
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code3 \
+    -a "ARC-Easy|ARC-Challenge|MMLU|GSM8K|HumanEval" -b 4
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -568,9 +614,9 @@ download ClimbMix through a proxy.
 | `tasks/ceval.py`, `tasks/cmmu.py`, `tasks/cmath.py` | C-Eval/CMMLU multiple choice (0-shot letter loss, same protocol as CORE) and CMATH generative task. |
 | `tasks/zh_sft.py` | Chinese SFT datasets: COIG-CQIA (jsonl), AlpacaGPT4Zh, Belle, SchoolMath, Firefly and GSM8K_zh (Chinese GSM8K train split with `####` answers), all filtered/shuffled deterministically into SmolTalk-style conversations. |
 | `tasks/zh_mcq.py` | Decontaminated Chinese multiple-choice task: parses single-answer A-D rows from COIG-CQIA exam, RainPPR/gaokao-dataset (164 JSONL files), Chinese-Logic-Multiple-Choice and a TCM sample, renders them with `render_mc_zh`, and drops rows sharing a 13-char shingle with C-Eval val or CMMLU test question+choices. |
-| `scripts/chat_sft.py` | Adds `--zh-sft`, `--zh-mcq`, `--zh-mcq-repeats`, `--en-code`, `--en-code-repeats`, `--init-source`, `--init-model-tag`, `--activation-checkpointing`, `--muon-momentum-offload` and per-task row caps (`--mmlu-rows`, `--gsm8k-rows`, `--coig-rows`, `--alpaca-rows`, `--school-math-rows`, `--gsm8k-zh-rows`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows`, `--en-code-alpaca-rows`, `--en-code-python-rows`) for the bilingual stages and stage-3 code recovery; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
+| `scripts/chat_sft.py` | Adds `--zh-sft`, `--zh-mcq`, `--zh-mcq-repeats`, `--en-code`, `--en-code-repeats`, `--en-code-feedback`, `--en-code-feedback-rows`, `--en-code-feedback-repeats`, `--init-source`, `--init-model-tag`, `--activation-checkpointing`, `--muon-momentum-offload` and per-task row caps (`--mmlu-rows`, `--gsm8k-rows`, `--coig-rows`, `--alpaca-rows`, `--school-math-rows`, `--gsm8k-zh-rows`, `--smoltalk-rows`, `--zh-belle-rows`, `--zh-firefly-rows`, `--en-code-alpaca-rows`, `--en-code-python-rows`) for the bilingual stages and stage-3/stage-7 code recovery; checks saved optimizer-state sharding against the current world size and warns/skips incompatible warm-starts instead of crashing when a single-card base is SFT'd on multiple cards. |
 | `scripts/soup_checkpoints.py` | Weighted linear interpolation of SFT checkpoints into a new `chatsft_checkpoints/<tag>/model_000001.pt` (dtype-preserving), used for the `d24a64r12zh48k-soup05` model soup. |
-| `tasks/code_sft.py` | English code SFT tasks (CodeAlpaca-20k, PythonCode18k) rendered as SmolTalk-style conversations; prompts sharing an 8-word shingle with any HumanEval test prompt are dropped. |
+| `tasks/code_sft.py` | English code SFT tasks (CodeAlpaca-20k, PythonCode18k, and CodeFeedback-Filtered-Instruction Python) rendered as SmolTalk-style conversations; prompts sharing an 8-word shingle with any HumanEval test prompt are dropped; CodeFeedback rows are additionally filtered to unique ASCII Python pairs under the 2,048-token context (51,008/156,526 kept). |
 | `scripts/chat_eval.py` | Registers `C-Eval`, `CMMLU`, `CMATH` as opt-in `-a` tasks, deliberately outside `all_tasks` so the reported ChatCORE stays the English-only metric. |
 | `tasks/common.py` | `download_task_file` for repos without a parquet export (supports nested paths and URL encoding for the gaokao JSONL tree); `render_mc_zh` keeps the same no-whitespace letter binding as `render_mc`. |
 | `tests/test_dataloader_mixture.py`, `tests/test_zh_data.py`, `tests/test_zh_mcq.py`, `tests/test_code_sft.py`, `tests/test_tasks.py` | Token-share pattern / interleaving / resume tests, val provenance guard tests, MCQ parser/decontamination tests, code task/decontamination tests, Chinese renderer and CMATH answer parsing tests. |

@@ -31,7 +31,7 @@ from tasks.mmlu import MMLU
 from tasks.smoltalk import SmolTalk
 from tasks.zh_sft import AlpacaGPT4Zh, Belle, COIGCQIA, Firefly, GSM8KZh, SchoolMath
 from tasks.zh_mcq import ChineseMCQ
-from tasks.code_sft import CodeAlpaca, PythonCode18k
+from tasks.code_sft import CodeAlpaca, CodeFeedbackPython, PythonCode18k
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -87,6 +87,9 @@ parser.add_argument("--en-code", action="store_true", help="add English code ins
 parser.add_argument("--en-code-repeats", type=int, default=1, help="repeat the English code task this many times")
 parser.add_argument("--en-code-alpaca-rows", type=int, default=-1, help="rows from CodeAlpaca-20k when --en-code is on (-1 = all)")
 parser.add_argument("--en-code-python-rows", type=int, default=-1, help="rows from PythonCode18k when --en-code is on (-1 = all)")
+parser.add_argument("--en-code-feedback", action="store_true", help="add filtered CodeFeedback-Filtered-Instruction Python code data")
+parser.add_argument("--en-code-feedback-rows", type=int, default=-1, help="rows from CodeFeedback Python when --en-code-feedback is on (-1 = all)")
+parser.add_argument("--en-code-feedback-repeats", type=int, default=1, help="repeat the CodeFeedback Python task this many times")
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -254,6 +257,11 @@ if args.en_code:
     ]
     for _ in range(max(1, args.en_code_repeats)):
         train_tasks += code_tasks
+if args.en_code_feedback:
+    feedback_task = CodeFeedbackPython(
+        stop=args.en_code_feedback_rows if args.en_code_feedback_rows > 0 else None
+    )
+    train_tasks += [feedback_task] * max(1, args.en_code_feedback_repeats)
 train_dataset = TaskMixture(train_tasks)
 mixture_summary = f"MMLU x{args.mmlu_epochs}, GSM8K x{args.gsm8k_epochs}"
 if smoltalk_stop is not None:
@@ -264,6 +272,8 @@ if args.zh_mcq:
     mixture_summary += f", Chinese MCQ x{max(1, args.zh_mcq_repeats)}"
 if args.en_code:
     mixture_summary += f", English code x{max(1, args.en_code_repeats)}"
+if args.en_code_feedback:
+    mixture_summary += f", CodeFeedback Python x{max(1, args.en_code_feedback_repeats)}"
 print0(f"Training mixture: {len(train_dataset):,} rows ({mixture_summary})")
 val_dataset = TaskMixture([
     SmolTalk(split="test"), # 24K rows in test set
