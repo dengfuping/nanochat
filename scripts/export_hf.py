@@ -28,6 +28,7 @@ import torch
 from safetensors.torch import save_file
 
 from nanochat.common import get_base_dir
+from nanochat.tokenizer import get_tokenizer_dir
 
 # Per-layer scalars: 24 + 24 + 1 + 1 + 24 values in total. Keeping them in fp32
 # costs 300 bytes and avoids re-quantising values that were trained at fp32.
@@ -54,7 +55,9 @@ def write_tokenizer_config(pickle_path, out_path):
     with open(out_path, "w") as f:
         json.dump(config, f)
         f.write("\n")
-    print(f"wrote      : {out_path} ({len(config['mergeable_ranks'])} merges, {len(config['special_tokens'])} special tokens)")
+    total_vocab = len(config["mergeable_ranks"]) + len(config["special_tokens"])
+    print(f"wrote      : {out_path} ({len(config['mergeable_ranks'])} merges, {len(config['special_tokens'])} special tokens, total vocab {total_vocab})")
+    return total_vocab
 
 
 def parse_args():
@@ -64,6 +67,7 @@ def parse_args():
     parser.add_argument("--step", type=int, required=True, help="training step, e.g. 8352")
     parser.add_argument("--out", type=str, required=True, help="output directory for the release files")
     parser.add_argument("--base-dir", type=str, default=None, help="nanochat cache root (default: NANOCHAT_BASE_DIR or ~/.cache/nanochat)")
+    parser.add_argument("--readme", type=str, default=None, help="custom README.md model card to copy instead of the default template")
     return parser.parse_args()
 
 
@@ -126,12 +130,13 @@ def main():
             "stage": args.source,
             "model_tag": args.model_tag,
             "step": args.step,
-            "tokens": total_batch * args.step if total_batch else None,
+            "tokens": None if meta.get("soup_sources") else (total_batch * args.step if total_batch else None),
             "total_batch_size": total_batch,
             "max_seq_len": meta.get("max_seq_len", config["sequence_len"]),
             "device_batch_size": meta.get("device_batch_size", user_config.get("device_batch_size")),
             "val_bpb": meta.get("val_bpb"),
             "total_training_time_seconds": meta.get("loop_state", {}).get("total_training_time"),
+            **({"soup_sources": meta["soup_sources"]} if meta.get("soup_sources") else {}),
         },
     }
     with open(os.path.join(args.out, "config.json"), "w") as f:
@@ -140,7 +145,9 @@ def main():
 
     # Tokenizer: tokenizer.pkl is the tiktoken-style encoding, token_bytes.pt maps
     # every token id to its raw bytes (used for bits-per-byte evaluation).
-    tokenizer_dir = os.path.join(base_dir, "tokenizer")
+    # Respect NANOCHAT_TOKENIZER_DIR via get_tokenizer_dir() so bilingual 49,152-vocab
+    # checkpoints get their own tokenizer instead of the default 32,768 English one.
+    tokenizer_dir = get_tokenizer_dir()
     for name in ("tokenizer.pkl", "token_bytes.pt"):
         src = os.path.join(tokenizer_dir, name)
         if not os.path.exists(src):
@@ -149,8 +156,15 @@ def main():
     # tokenizer.pkl pickles a tiktoken Encoding object, which only unpickles
     # against a compatible tiktoken build. Also dump the raw tables so the
     # tokenizer can be rebuilt with plain json + tiktoken of any recent version.
-    write_tokenizer_config(os.path.join(tokenizer_dir, "tokenizer.pkl"), os.path.join(args.out, "tokenizer_config.json"))
-    print(f"copied     : tokenizer.pkl, token_bytes.pt, tokenizer_config.json -> {args.out}")
+    tokenizer_vocab = write_tokenizer_config(
+        os.path.join(tokenizer_dir, "tokenizer.pkl"), os.path.join(args.out, "tokenizer_config.json")
+    )
+    if tokenizer_vocab != config["vocab_size"]:
+        raise ValueError(
+            f"tokenizer vocab {tokenizer_vocab} does not match model vocab_size {config['vocab_size']} "
+            f"(tokenizer dir: {tokenizer_dir}); check NANOCHAT_TOKENIZER_DIR"
+        )
+    print(f"copied     : tokenizer.pkl, token_bytes.pt, tokenizer_config.json from {tokenizer_dir} -> {args.out}")
 
     # The loader, CLI and model card are static templates kept in release/, so the
     # published folder is reproducible from a fresh checkout. The base stage and the
@@ -164,7 +178,10 @@ def main():
     else:
         chat_dir = os.path.join(repo_root, "release", "hf-chat")
         templates.append(("generate.py", os.path.join(chat_dir, "generate.py")))
-        templates.append(("README.md", os.path.join(chat_dir, f"README-{args.source}.md")))
+        if args.readme:
+            templates.append(("README.md", args.readme))
+        else:
+            templates.append(("README.md", os.path.join(chat_dir, f"README-{args.source}.md")))
     for name, src in templates:
         if not os.path.exists(src):
             raise FileNotFoundError(src)

@@ -670,6 +670,32 @@ To reproduce:
 python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code4 -a HumanEval -b 4
 ```
 
+### Exported `c3s50` Hugging Face release
+
+Fixed `scripts/export_hf.py` so bilingual checkpoints use `NANOCHAT_TOKENIZER_DIR`
+(`tokenizer_zh48k`) instead of the hard-coded default 32k tokenizer, and added a
+`vocab_size` check between the exported tokenizer tables and model config. Exported
+`d24a64r12zh48k-soup-c3s50` step 1 to:
+
+`/data/fuping.dfp/probe/hf_release/nanochat-1.4b-d24-zh48k-sft-c3s50` (3.47 GB)
+
+with a dedicated model card (`release/hf-chat/README-sft-zh48k-c3s50.md`) that marks
+it as an experimental, not-target-passing checkpoint. Verified: `config.json` vocab
+49,152; `tokenizer_config.json` 49,143 merges + 9 special tokens = 49,152; standalone
+`generate.py` answers Chinese prompts correctly; logits from the exported `model.py`
+match the training checkpoint exactly (max |diff| 0.0, top-1 agree 100%). Not uploaded
+to the Hub; keep it as the internal research release while optimization continues.
+
+To reproduce:
+
+```bash
+export NANOCHAT_BASE_DIR=/data/fuping.dfp/.cache/nanochat
+export NANOCHAT_TOKENIZER_DIR=$NANOCHAT_BASE_DIR/tokenizer_zh48k
+python -m scripts.export_hf --source sft --model-tag d24a64r12zh48k-soup-c3s50 \
+    --step 1 --out /data/fuping.dfp/probe/hf_release/nanochat-1.4b-d24-zh48k-sft-c3s50 \
+    --readme release/hf-chat/README-sft-zh48k-c3s50.md
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
@@ -728,7 +754,7 @@ download ClimbMix through a proxy.
 
 | File | What it does |
 | --- | --- |
-| `scripts/export_hf.py` | Converts a training checkpoint into a self-contained release folder: one bf16 `model.safetensors` (per-layer scalars stay fp32), `config.json`, tokenizer tables as JSON, the standalone `model.py` / `generate.py`, and the model card. |
+| `scripts/export_hf.py` | Converts a training checkpoint into a self-contained release folder: one bf16 `model.safetensors` (per-layer scalars stay fp32), `config.json`, tokenizer tables as JSON, the standalone `model.py` / `generate.py`, and the model card. Respects `NANOCHAT_TOKENIZER_DIR` (via `get_tokenizer_dir()`) and validates the exported tokenizer vocab against `config["vocab_size"]`, so bilingual 49,152-vocab checkpoints export the right tokenizer; supports `--readme` for a custom card and records `soup_sources` in `config.json`. |
 | `scripts/verify_hf_export.py` | Loads the original fp32-master checkpoint through `nanochat` and the published safetensors through `release/hf/model.py`, then compares logits on fixed token sequences. |
 | `scripts/publish_hf.sh` | Creates the repo, sets its visibility explicitly, and uploads the folder through the local proxy. |
 | `scripts/serve_base.py` | Minimal standard-library + torch inference server (`/health`, `/generate`, and a tiny HTML page), so a checkpoint can be exercised without installing a web framework. |
