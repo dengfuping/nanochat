@@ -651,6 +651,25 @@ python -m scripts.chat_eval -i sft -g d24a64r12zh48k-soup-c3s40 \
 # replace -g with d24a64r12zh48k-soup-c3s60 for the other soup
 ```
 
+### Short low-LR probe from c3s50 (stage 8, `code4`, failed)
+
+Tried to recover the last two HumanEval problems with a short low-LR pass from
+`c3s50`: 24 optimizer steps (3072 micro-batches), `--init-lr-frac 0.06`, fresh
+optimizer, same 387,860-row mixture as stage 7, single L20 GPU 6, 17.81 min
+training, peak 27,915 MiB; val bpb 0.3246 -> 0.3580.
+
+HumanEval-only evaluation dropped from 9.15% (15/164) to 6.71% (11/164), so the
+probe was stopped without a full Chinese/English evaluation. Low-LR rebalancing
+from `c3s50` is not promising; `c3s50` remains the recommended checkpoint
+(HumanEval 9.15%, ChatCORE 0.2050, CMATH 20.77%).
+
+To reproduce:
+
+```bash
+/data/fuping.dfp/probe/run_sft_zh48k_code4.sh
+python -m scripts.chat_eval -i sft -g d24a64r12zh48k-code4 -a HumanEval -b 4
+```
+
 ## Changes in this fork
 
 This fork ([dengfuping/nanochat](https://github.com/dengfuping/nanochat)) is based on upstream
